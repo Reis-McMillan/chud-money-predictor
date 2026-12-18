@@ -1,3 +1,6 @@
 [submodule "deploy"]
 	path = deploy
 	url = git@github.com:Reis-McMillan/deploy.git
+[submodule "chud-money"]
+	path = chud-money
+	url = https://github.com/Reis-McMillan/chud-money

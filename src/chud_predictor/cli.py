@@ -12,33 +12,21 @@ import typer
 
 from .settings import Settings, load_settings
 
-app = typer.Typer(add_completion=False, no_args_is_help=True, help="TimesFM 3.0 forecasts of the Kalshi KXBTC15M contract price.")
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="Event-driven forecasts and replay of the Kalshi KXBTC15M order book.")
 api_app = typer.Typer(help="chud-money API inspection.")
 auth_app = typer.Typer(help="Verys login for the chud-money API.")
 app.add_typer(api_app, name="api")
 app.add_typer(auth_app, name="auth")
 
-_state: dict[str, Any] = {"settings": None, "config": {}}
+#: ms each way: for data to arrive, and again for an order to take effect
+DELAYS = (10, 20, 30, 40, 50)
+
+_state: dict[str, Any] = {"settings": None}
 log = logging.getLogger("chudp")
 
 
 def _settings() -> Settings:
     return _state["settings"]
-
-
-def _load_config(path: Path | None) -> None:
-    if path:
-        _state["config"] = tomllib.loads(path.read_text())
-        log.info("config %s: %s", path, _state["config"])
-
-
-def _pick(flag: Any, section: str, key: str, default: Any) -> Any:
-    """Explicit CLI flag (not None) > config file > default."""
-    return flag if flag is not None else _state["config"].get(section, {}).get(key, default)
-
-
-def _date(s: str | None) -> date | None:
-    return date.fromisoformat(s) if s else None
 
 
 def _utcnow() -> datetime:
@@ -47,7 +35,6 @@ def _utcnow() -> datetime:
 
 @app.callback()
 def main(
-    config: Annotated[Path | None, typer.Option("--config", help="TOML config; also accepted after the sub-command")] = None,
     data_dir: Annotated[Path | None, typer.Option("--data-dir")] = None,
     env_file: Annotated[Path, typer.Option("--env-file")] = Path(".env"),
     verbose: Annotated[int, typer.Option("-v", count=True)] = 0,
@@ -55,7 +42,6 @@ def main(
     logging.basicConfig(level=logging.DEBUG if verbose > 1 else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     _state["settings"] = load_settings(env_file, data_dir)
-    _load_config(config)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -194,198 +180,206 @@ def _api():
     return ChudApi(_settings(), tokens=_provider())
 
 
+def _specs(tables: str):
+    from .api import DEFAULT_TABLES, TABLES
+
+    names = DEFAULT_TABLES if tables == "default" else tuple(TABLES) if tables == "all" else tuple(tables.split(","))
+    if any(n not in TABLES for n in names):
+        raise typer.BadParameter(f"tables: default, all, or a comma list of {', '.join(TABLES)}")
+    return [TABLES[n] for n in names]
+
+
+def _day(s: str) -> date:
+    try:
+        return date.fromisoformat(s)
+    except ValueError as e:
+        raise typer.BadParameter(f"{s!r} is not a YYYY-MM-DD date") from e
+
+
+TablesOpt = Annotated[str, typer.Option(help="default (brti, ticker, book), all, or a comma list")]
+StartArg = Annotated[str, typer.Argument(help="first UTC day, YYYY-MM-DD")]
+EndArg = Annotated[str, typer.Argument(help="last UTC day, inclusive")]
+
+
 @api_app.command("info")
 def api_info() -> None:
-    """Row counts and time bounds of both source tables from the API, and the local raw coverage."""
-    from .api import SOURCES
-    from .download import MANIFEST_NAME, Manifest, candidate_days
+    """What the API still holds per table, and the hours on disk."""
+    from .api import TABLES, ApiError
 
     api = _api()          # /{tag} and /healthz are public: no token is fetched here
     detail = api.market()
     m, qdb = detail["market"], detail.get("questdb") or {}
-    typer.echo(f"{_settings().api_base} {api.health()}; market {m['tag']} (index {m['index_id']}, series {m['series_ticker']}); "
-               f"summary refreshed {qdb.get('refreshed_at')}" + (f" [error: {qdb['error']}]" if qdb.get("error") else ""))
-    for spec in SOURCES.values():
-        b = api.bounds(spec)
-        typer.echo(f"[{spec.name}] {spec.table} ({spec.key_column}={spec.key}): {b.rows:,} rows, {b.min_ts} .. {b.max_ts}")
-        man = Manifest.load(_settings().raw_dir_for(spec.name) / MANIFEST_NAME)
-        done = man.complete_days()
-        local = sum(r.rows for r in man.days.values())
-        line = f"    local: {len(man.days)} days ({len(done)} complete), {local:,} rows"
-        if done:
-            line += f", {done[0]} .. {done[-1]}"
-        if b.min_ts and b.max_ts:
-            n_all = len(candidate_days(b.min_ts, b.max_ts + timedelta(microseconds=1)))
-            line += f"; {max(0, n_all - len(man.days))} of {n_all} days not downloaded"
-        typer.echo(line)
+    typer.echo(f"{_settings().api_base} {api.health()}; market {m['tag']}; summary refreshed {qdb.get('refreshed_at')}" + (f" [error: {qdb['error']}]" if qdb.get("error") else ""))
+    for spec in TABLES.values():
+        try:
+            b = api.bounds(spec)
+        except ApiError:                                 # a backend older than the table
+            typer.echo(f"{spec.name:16s} not served by this backend")
+            continue
+        local = sorted((_settings().raw_dir / spec.table).glob("date=*/*.parquet"))
+        span = f"{local[0].parent.name[5:]} .. {local[-1].parent.name[5:]}" if local else "none"
+        typer.echo(f"{spec.name:16s} API {b.rows:>13,} rows, {b.min_ts} .. {b.max_ts}; on disk {len(local)} hours, {span}")
 
 
 @app.command()
 def download(
-    source: Annotated[str, typer.Option(help="both | brti | contracts")] = "both",
-    start: Annotated[str | None, typer.Option(help="first UTC day, YYYY-MM-DD")] = None,
-    end: Annotated[str | None, typer.Option(help="last UTC day, YYYY-MM-DD")] = None,
-    jobs: Annotated[int, typer.Option(help="concurrent day streams; the API allows 2 in total")] = 1,
-    force: bool = False,
-    verify_only: bool = False,
+    tables: TablesOpt = "default",
+    start: Annotated[str | None, typer.Option(help="first UTC day to fetch from the API")] = None,
+    end: Annotated[str | None, typer.Option(help="last UTC day to fetch from the API")] = None,
+    jobs: Annotated[int, typer.Option(help="concurrent API exports; the API allows 10 per user")] = 4,
+    archive: Annotated[bool, typer.Option(help="mirror the archive bucket")] = True,
+    api: Annotated[bool, typer.Option(help="fetch the hours the archive lacks from the API")] = True,
 ) -> None:
-    """Pull raw rows into data/raw/<source>/date=YYYY-MM-DD.parquet (incremental, idempotent)."""
-    from .api import SOURCES
-    from .download import download as _download
+    """Raw tables into data/raw/<table>/date=YYYY-MM-DD/HH.parquet. Files already there are kept."""
+    from .download import fill_from_api, sync_archive
 
-    names = list(SOURCES) if source == "both" else [source]
-    if any(n not in SOURCES for n in names):
-        raise typer.BadParameter(f"source must be one of both, {', '.join(SOURCES)}")
-    api = _api()
-    failed = False
-    for name in names:
-        rep = _download(api, _settings().raw_dir_for(name), SOURCES[name], start=_date(start), end=_date(end), jobs=jobs, force=force, verify_only=verify_only)
-        if verify_only:
-            typer.echo(f"[{name}] would fetch {len(rep.planned)} days: {', '.join(d.isoformat() for d in rep.planned[:10])}{' ...' if len(rep.planned) > 10 else ''}")
-        typer.echo(rep.summary())
-        failed |= bool(rep.failed)
+    s, specs, failed = _settings(), _specs(tables), 0
+    if archive:
+        sync_archive(s.raw_dir, specs, s.archive_bucket, s.archive_service_account)
+    if api:
+        client = _api()
+        for spec in specs:
+            got = fill_from_api(client, s.raw_dir, spec, _day(start) if start else None, _day(end) if end else None, jobs)
+            typer.echo(f"[{spec.name}] {got}")
+            failed += got["failed"]
     if failed:
         raise typer.Exit(code=1)
 
 
 @app.command()
-def resample(freq: str = "1m", force: bool = False) -> None:
-    """Build regular BRTI bars from the on-the-second ticks (homogeneous across the 1 Hz -> 5 Hz change)."""
-    from .resample import build
+def kalshi(start: StartArg, end: EndArg, trades: Annotated[bool, typer.Option(help="also the trade tape, about half an hour per day")] = True) -> None:
+    """Strikes, results and trades from Kalshi's public API, newest day first. Resumable."""
+    from .kalshi import Kalshi, fetch_markets, fetch_trades
 
-    out, meta = build(_settings().raw_dir, _settings().processed_dir, freq, force)
-    typer.echo(f"{out}: {meta['n_bars']:,} bars, {meta['n_gaps']} gaps, {meta['n_not_full']} not full, largest gap {meta['largest_gap_bars']} bars, "
-               f"{meta['first_ts']} .. {meta['last_ts']}; days at 1 Hz {meta['days_once_per_second']}, sub-second {meta['days_sub_second']}")
-
-
-@app.command()
-def frame(force: bool = False, vol_lookback: int = 240, rv_lookback: int = 30) -> None:
-    """Join the BRTI bars with the contract candles into the 1-minute model frame and print its audit."""
-    from .features import build_frame
-
-    out, meta = build_frame(_settings().processed_dir, _settings().contracts_raw_dir, vol_lookback=vol_lookback, rv_lookback=rv_lookback, force=force)
-    typer.echo(f"{out}: {meta['n_rows']:,} rows {meta['first_ts']} .. {meta['last_ts']}")
-    typer.echo(f"  contract candles on {meta['n_rows_with_candle']:,} rows ({meta['contract_first_ts']} .. {meta['contract_last_ts']}); "
-               f"{meta['n_windows']:,} windows, {meta['n_complete_windows']:,} with all 15 candles")
-    typer.echo(f"  strikes imputed from BRTI in {meta['n_windows_strike_imputed']} windows; |kalshi strike - BRTI mean of the minute before| "
-               f"median {meta['strike_identity_abs_err_p50']}, p99 {meta['strike_identity_abs_err_p99']} USD")
-    typer.echo(f"  rows with a degenerate quote (spread > 10c): {meta['n_rows_quote_degenerate']:,}; "
-               f"price vs index settlement disagreement: {meta['outcome_disagreement_rate']}")
-
-
-@app.command("backtest-contract")
-def backtest_contract(
-    config: Annotated[Path | None, typer.Option("--config", help="TOML with [spec] and [run]; flags override")] = None,
-    context: Annotated[int | None, typer.Option(help="context rows (multiple of 32)")] = None,
-    covariates: Annotated[str | None, typer.Option(help="full | full_rv | no_fair_path | brti_only | quotes_only | calendar_only | none")] = None,
-    minutes: Annotated[str | None, typer.Option(help="origin minutes, '0-14' | '0,5,10,14'")] = None,
-    max_ctx_gap_frac: Annotated[float | None, typer.Option()] = None,
-    require_quote_ok: Annotated[bool | None, typer.Option("--require-quote-ok/--no-require-quote-ok")] = None,
-    start: Annotated[str | None, typer.Option()] = None,
-    end: Annotated[str | None, typer.Option()] = None,
-    stride_windows: Annotated[int | None, typer.Option()] = None,
-    max_windows: Annotated[int | None, typer.Option()] = None,
-    origin_chunk: Annotated[int | None, typer.Option()] = None,
-    batch_size: Annotated[int | None, typer.Option()] = None,
-    device: Annotated[str | None, typer.Option(help="auto | cpu | mps | cuda")] = None,
-    model_id: Annotated[str | None, typer.Option(help="HF repo id or a fine-tuned checkpoint directory")] = None,
-    symmetric: Annotated[bool | None, typer.Option("--symmetric/--no-symmetric")] = None,
-    fan_lookback_days: Annotated[int | None, typer.Option()] = None,
-    fan_from: Annotated[Path | None, typer.Option(help="persistence fan file, e.g. data/finetune/<run>/baselines.parquet")] = None,
-    bootstrap_days: Annotated[int | None, typer.Option()] = None,
-    plot: Annotated[bool | None, typer.Option("--plot/--no-plot")] = None,
-    trajectories: Annotated[int | None, typer.Option()] = None,
-    run_id: Annotated[str | None, typer.Option()] = None,
-) -> None:
-    """Forecast the contract mid at every remaining minute, from every minute of every window, and score it against persistence."""
-    from .backtest import ContractBacktestConfig, run_contract_backtest
-    from .origins import ContractSpec
-
-    _load_config(config)
-    spec = ContractSpec(
-        context=_pick(context, "spec", "context", 1024), covariates=_pick(covariates, "spec", "covariates", "full"),
-        minutes=_pick(minutes, "spec", "minutes", "0-14"), max_ctx_gap_frac=_pick(max_ctx_gap_frac, "spec", "max_ctx_gap_frac", 0.01),
-        require_quote_ok=_pick(require_quote_ok, "spec", "require_quote_ok", False),
-    )
-    dev = _pick(device, "run", "device", None)
-    cfg = ContractBacktestConfig(
-        spec=spec, start=_date(_pick(start, "run", "start", None)), end=_date(_pick(end, "run", "end", None)),
-        stride_windows=_pick(stride_windows, "run", "stride_windows", 1), max_windows=_pick(max_windows, "run", "max_windows", None),
-        origin_chunk=_pick(origin_chunk, "run", "origin_chunk", 256), batch_size=_pick(batch_size, "run", "batch_size", 32),
-        device=None if dev == "auto" else dev, model_id=_pick(model_id, "run", "model_id", "google/timesfm-3.0-pytorch"),
-        symmetric=_pick(symmetric, "run", "symmetric", False), fan_lookback_days=_pick(fan_lookback_days, "run", "fan_lookback_days", 30),
-        fan_from=fan_from, bootstrap_days=_pick(bootstrap_days, "run", "bootstrap_days", 1000), plot=_pick(plot, "run", "plot", False),
-        trajectories=_pick(trajectories, "run", "trajectories", 12), run_id=run_id,
-    )
-    log.info("resolved config: %s", cfg)
-    out = run_contract_backtest(_settings(), cfg)
-    typer.echo((out / "summary.txt").read_text())
-    typer.echo(f"run dir: {out}")
+    k, raw = Kalshi(), _settings().raw_dir
+    lo, day = _day(start), _day(end)
+    typer.echo(f"{fetch_markets(k, lo, day, raw)} settled markets")
+    while trades and day >= lo:
+        fetch_trades(k, day, raw)
+        day -= timedelta(days=1)
 
 
 @app.command()
-def rescore(
-    run_id: str,
-    require_quote_ok: Annotated[bool, typer.Option("--require-quote-ok/--no-require-quote-ok", help="drop origins whose quote is degenerate")] = False,
-    fan_from: Annotated[Path | None, typer.Option(help="swap the persistence fan")] = None,
-    bootstrap_days: Annotated[int | None, typer.Option()] = None,
-    plot: bool = False,
-    label: Annotated[str | None, typer.Option()] = None,
-) -> None:
-    """Re-score an existing run's forecasts (no model needed)."""
-    from .backtest import rescore as _rescore
+def build(start: StartArg, end: EndArg, jobs: int = 10) -> None:
+    """Rebuild the books and cache every touch event for training."""
+    from .dataset import build as _build
 
-    out = _rescore(_settings(), run_id, require_quote_ok=require_quote_ok, fan_from=fan_from, plot=plot, bootstrap_days=bootstrap_days, label=label)
-    typer.echo((out / "summary.txt").read_text())
-    typer.echo(f"rescore dir: {out}")
+    infos = _build(_settings().raw_dir, _settings().events_dir, _day(start), _day(end), jobs)
+    typer.echo(f"{sum(len(i['windows']) for i in infos):,} markets, {sum(i['events'] for i in infos):,} events")
 
 
 @app.command()
-def finetune(
-    config: Annotated[Path | None, typer.Option("--config", help="TOML with a [finetune] section; flags override")] = None,
-    context: Annotated[int | None, typer.Option()] = None,
-    covariates: Annotated[str | None, typer.Option()] = None,
-    start: Annotated[str | None, typer.Option(help="clip the data before splitting, YYYY-MM-DD")] = None,
-    end: Annotated[str | None, typer.Option()] = None,
-    val_frac: Annotated[float | None, typer.Option()] = None,
-    test_frac: Annotated[float | None, typer.Option()] = None,
-    val_start: Annotated[str | None, typer.Option(help="explicit validation start (overrides the fractions)")] = None,
-    test_start: Annotated[str | None, typer.Option(help="explicit test start (overrides the fractions)")] = None,
-    embargo_bars: Annotated[int | None, typer.Option()] = None,
-    model_id: Annotated[str | None, typer.Option(help="HF repo id or a local checkpoint dir to continue from")] = None,
-    device: Annotated[str | None, typer.Option(help="auto | cpu | mps | cuda")] = None,
-    precision: Annotated[str | None, typer.Option(help="fp32 | bf16")] = None,
-    trainable: Annotated[str | None, typer.Option(help="all | head | last:N")] = None,
-    loss_scale: Annotated[str | None, typer.Option(help="none | fan")] = None,
-    lr: Annotated[float | None, typer.Option()] = None,
-    max_steps: Annotated[int | None, typer.Option()] = None,
-    batch_size: Annotated[int | None, typer.Option(help="origins per optimiser step")] = None,
-    micro_batch: Annotated[int | None, typer.Option(help="origins per forward/backward pass")] = None,
-    eval_every: Annotated[int | None, typer.Option()] = None,
-    eval_samples: Annotated[int | None, typer.Option(help="origins scored per split; 0 = all")] = None,
-    patience: Annotated[int | None, typer.Option()] = None,
-    seed: Annotated[int | None, typer.Option()] = None,
-    run_id: Annotated[str | None, typer.Option()] = None,
-) -> None:
-    """Fine-tune TimesFM on the contract price with a chronological train / validation / test split."""
-    from .finetune import FinetuneConfig, run_finetune
+def extras(start: StartArg, end: EndArg, jobs: int = 10) -> None:
+    """Add trade flow, the index by arrival and Coinbase to days already built. Needs trades and the Coinbase tables."""
+    from .coinbase import build as _quotes
+    from .dataset import extras as _extras
 
-    _load_config(config)
-    flags = {k: v for k, v in locals().items() if k != "config" and v is not None and k in FinetuneConfig.__dataclass_fields__}
-    merged = {**_state["config"].get("finetune", {}), **flags}
-    for k in ("start", "end", "val_start", "test_start"):
-        if isinstance(merged.get(k), str):
-            merged[k] = date.fromisoformat(merged[k])
-    if merged.get("device") == "auto":
-        merged["device"] = None
-    try:
-        cfg = FinetuneConfig(**merged)
-    except TypeError as e:
-        raise typer.BadParameter(f"unknown [finetune] option: {e}") from e
-    log.info("resolved config: %s", cfg)
-    out = run_finetune(_settings(), cfg)
-    typer.echo((out / "summary.txt").read_text())
-    typer.echo(f"run dir: {out}")
+    s = _settings()
+    typer.echo(f"{_quotes(s.raw_dir, s.coinbase_dir, _day(start) - timedelta(days=1), _day(end), jobs):,} new Coinbase quotes")
+    for i in _extras(s.raw_dir, s.coinbase_dir, s.events_dir, _day(start), _day(end), jobs):
+        typer.echo(f"{i['day']} markets without trades {i['no_trades']}, spot {i['spot']:.1%}, futures {i['perp']:.1%}")
+
+
+@app.command()
+def train(
+    name: Annotated[str, typer.Argument(help="run name, under data/runs")],
+    config: Annotated[Path | None, typer.Option(help="TOML with TrainConfig fields")] = None,
+) -> None:
+    """Train the forecaster; the best checkpoint by validation pinball loss is kept."""
+    from .train import TrainConfig
+    from .train import train as _train
+
+    _train(_settings().events_dir, _settings().runs_dir / name, TrainConfig(**(tomllib.loads(config.read_text()) if config else {})))
+
+
+@app.command()
+def forecast(name: Annotated[str, typer.Argument(help="run name")], start: StartArg, end: EndArg) -> None:
+    """Write a run's forecasts for every market of some days, for `backtest`."""
+    from .backtest import write_forecasts
+    from .store import Store
+    from .train import day_range, load
+
+    run = _settings().runs_dir / name
+    model = load(run / "best.pt")
+    n = sum(write_forecasts(model, Store(_settings().events_dir, [d], extras=model.cfg.extras), run / "forecasts") for d in day_range(start, end))
+    typer.echo(f"{n} markets written")
+
+
+@app.command()
+def label(start: StartArg, end: EndArg, jobs: int = 12) -> None:
+    """Replay hypothetical orders to label whether they fill and what the fill is worth. Needs trades."""
+    from .orders import build_day
+    from .train import day_range
+
+    s = _settings()
+    for d in day_range(start, end):
+        typer.echo(f"{d} {build_day(s.raw_dir, s.events_dir, s.orders_dir, d, jobs=jobs)} markets")
+
+
+@app.command()
+def train_fills(
+    name: Annotated[str, typer.Argument(help="run name, under data/runs")],
+    config: Annotated[Path | None, typer.Option(help="TOML with OrderConfig fields, e.g. `trunk`")] = None,
+) -> None:
+    """Train the fill-aware model on top of a trained forecaster."""
+    from .orders import OrderConfig
+    from .orders import train as _train
+
+    _train(_settings().events_dir, _settings().orders_dir, _settings().runs_dir / name, OrderConfig(**(tomllib.loads(config.read_text()) if config else {})))
+
+
+@app.command()
+def values(
+    name: Annotated[str, typer.Argument(help="fill-aware run name")],
+    start: StartArg,
+    end: EndArg,
+    delay: Annotated[list[float] | None, typer.Option(help="ms, used for data and for orders (repeatable)")] = None,
+) -> None:
+    """Write a fill-aware run's values for every market of some days, for `backtest --values`. About 3.5 GB per day and delay."""
+    from .orders import load_orders, write_values
+    from .store import Store
+    from .train import day_range
+
+    run = _settings().runs_dir / name
+    model, trips = load_orders(run / "best.pt"), tuple(2 * d for d in delay or DELAYS)
+    n = sum(write_values(model, Store(_settings().events_dir, [d], extras=model.cfg.extras), run / "values", trips) for d in day_range(start, end))
+    typer.echo(f"{n} markets written")
+
+
+@app.command()
+def backtest(
+    start: StartArg,
+    end: EndArg,
+    run: Annotated[str | None, typer.Option(help="run whose forecasts drive the model policies")] = None,
+    values: Annotated[str | None, typer.Option(help="fill-aware run whose values drive the value policies")] = None,
+    exits: Annotated[list[str] | None, typer.Option("--exit", help="how value policies close: none, best or peak (repeatable)")] = None,
+    threshold: Annotated[list[float] | None, typer.Option(help="edge thresholds in $0.001 (repeatable)")] = None,
+    horizon: Annotated[int, typer.Option(help="index into the horizons: 16, 32, 64, 128 events for --run; 100, 300, 1000, 3000 ms for --values")] = 3,
+    hysteresis: float = 0.0,
+    delay: Annotated[list[float] | None, typer.Option(help="ms, used for data and for orders (repeatable)")] = None,
+    size: Annotated[float, typer.Option(help="contracts per order")] = 10,
+    max_pos: float = 100,
+    out: Annotated[Path | None, typer.Option(help="write the per-market rows here")] = None,
+) -> None:
+    """Replay resting-order policies: always, the forecast's with --run, the fill-aware ones with --values."""
+    import polars as pl
+
+    from .backtest import Scenario, summarise
+    from .backtest import run as _run
+    from .strategy import Policy
+
+    s = _settings()
+    policies = [Policy("always")] + ([Policy("model", t, horizon, hysteresis) for t in threshold or [0.0]] if run else [])
+    if values:
+        if bad := set(exits or ()) - {"none", "best", "peak"}:
+            raise typer.BadParameter(f"--exit: none, best or peak, not {', '.join(sorted(bad))}")
+        policies += [Policy("value", t, horizon, hysteresis, "" if x == "none" else x) for t in threshold or [0.0] for x in exits or ["none", "best", "peak"]]
+    scenarios = [Scenario(d, d, q, size, max_pos) for d in delay or DELAYS for q in ("pessimistic", "random", "optimistic")]
+    df = _run(s.raw_dir, _day(start), _day(end), policies, scenarios, s.runs_dir / run / "forecasts" if run else None, values=s.runs_dir / values / "values" if values else None)
+    if out:
+        df.write_parquet(out)
+    with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=220, float_precision=3):
+        typer.echo(summarise(df))
 
 
 if __name__ == "__main__":
