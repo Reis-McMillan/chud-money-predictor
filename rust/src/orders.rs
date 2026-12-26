@@ -6,7 +6,7 @@
 //! filled earlier is marked [`EARLY`]. The order is then left alone; fills are counted per horizon.
 
 use crate::book::{Rows, Steps, Touch, ONE};
-use crate::queue::{self, CancelModel, Resting, Trades};
+use crate::queue::{self, CancelModel, Fifo, Resting, Trades};
 
 pub const OK: u8 = 0;
 pub const EARLY: u8 = 1;
@@ -57,13 +57,14 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
     let mut out = Labels { status: vec![OK; n], first: vec![-1; n], filled: vec![0; n * h] };
     let mut rng = if let CancelModel::Random(seed) = ask.cancels { seed } else { 0 };
     let mut steps = Steps::new(rows);
+    let mut fifo = (ask.cancels == CancelModel::Matched).then(Fifo::new);
     let mut live: Vec<Live> = vec![];
     let (mut credit, mut cancels) = (vec![], vec![]);
     let mut last = Touch::default();
     let (mut t, mut event, mut next) = (0usize, 0i64, 0usize);
 
     // Orders whose decision takes effect by `now` join the book as it stands.
-    let join = |live: &mut Vec<Live>, steps: &Steps, now: i64, out: &mut Labels| {
+    let join = |live: &mut Vec<Live>, steps: &Steps, fifo: &Option<Fifo>, now: i64, out: &mut Labels| {
         live.retain_mut(|o| {
             if !o.joined && o.at <= now {
                 let other = steps.book.best[1 - o.side];
@@ -72,6 +73,7 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
                     return false;
                 }
                 o.q.ahead = steps.book.size[o.side][o.q.price as usize];
+                o.q.seq = fifo.as_ref().map_or(0, |f| f.back());
                 o.joined = true;
             }
             o.at + ask.horizons[h - 1] >= now
@@ -81,8 +83,11 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
     while let Some(step) = steps.peek() {
         while t < trades.ts.len() && trades.ts[t] < step.ts + 1000 {
             let ts = trades.ts[t];
-            join(&mut live, &steps, ts, &mut out);
+            join(&mut live, &steps, &fifo, ts, &mut out);
             let (s, price) = trades.maker(t);
+            if let Some(f) = fifo.as_mut() {
+                f.trade(s, price, trades.size[t]);
+            }
             live.retain_mut(|o| {
                 if o.side != s || !o.joined {
                     return true;
@@ -107,13 +112,21 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
             }
             t += 1;
         }
-        join(&mut live, &steps, step.ts, &mut out);
+        join(&mut live, &steps, &fifo, step.ts, &mut out);
+        if step.snapshot {
+            if let Some(f) = fifo.as_mut() {
+                f.snapshot(rows, &step);
+            }
+        }
         if steps.book.ready && !step.snapshot {
-            queue::cancels(rows, &step, &steps.book, &mut credit, &mut cancels);
+            queue::cancels(rows, &step, &steps.book, &mut credit, &mut cancels, fifo.as_mut());
             for c in &cancels {
                 for o in live.iter_mut().filter(|o| o.joined && o.side == c.side) {
                     o.q.cancel(c, ask.cancels, &mut rng);
                 }
+            }
+            if let Some(f) = fifo.as_mut() {
+                f.joins(rows, &step);
             }
         }
         credit.clear();
@@ -130,7 +143,8 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
             if touch.two_sided() {
                 let share = ask.share[next];
                 let ahead = (share.max(0.0) as f64 * level as f64) as i64;
-                let q = Resting { price, left: ask.size, ahead };
+                let seq = fifo.as_ref().map_or(0, |f| f.at(side, price, ahead));
+                let q = Resting { price, left: ask.size, ahead, seq };
                 live.push(Live { i: next, side, at: step.ts + 1000 + ask.delay[next], q, joined: share >= 0.0 });
             } else {
                 out.status[next] = REJECTED;

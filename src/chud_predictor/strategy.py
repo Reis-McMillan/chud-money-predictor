@@ -48,11 +48,18 @@ class Policy:
     fill: int = -1
     #: `peak`: index into `orders.MARKS` at which an exit fill is valued; None for `horizon`
     exit_horizon: int | None = None
+    #: (share, window ms, cooldown ms): pull an entry resting at the best price once trades in the last
+    #: `window` ms took at least `share` of that level, and keep off that price for `cooldown` ms (`pull`)
+    pull: tuple[float, float, float] | None = None
+    #: names of the value outputs, for the label, when the model's horizons are not `orders.MARKS`
+    marks: tuple[str, ...] | None = None
 
     @property
     def label(self) -> str:
-        from .orders import FILL_MS, MARKS
+        from .orders import FILL_MS
+        from .orders import MARKS as default
 
+        MARKS = self.marks or default  # noqa: N806
         bits = [self.kind]
         if self.kind == "oracle":
             bits.append(f"{self.horizon}ms")
@@ -69,6 +76,8 @@ class Policy:
             if self.exit == "peak" and self.kind in ("value", "ladder"):
                 h = self.horizon if self.exit_horizon is None else self.exit_horizon
                 bits.append(f"@{MARKS[h]} fill<{FILL_MS[self.fill] / 1000:g}s")
+        if self.pull:
+            bits.append("pull {:g}/{:g}ms/{:g}ms".format(*self.pull))
         return " ".join(bits)
 
 
@@ -153,6 +162,46 @@ def exit_prices(e: dict[str, np.ndarray], fill: np.ndarray, value: np.ndarray, e
                     cur = max(b - k * tk, 0)
             res.append(cur)
         out[:, s] = res
+    return out
+
+
+def pull(e: dict[str, np.ndarray], trades: dict[str, np.ndarray], quote: np.ndarray, share: float, window_ms: float, cool_ms: float) -> np.ndarray:
+    """`quote` with entries at the best price taken away after trades ate `share` of that level.
+
+    At each event, the trades of the last `window_ms` (exchange time, the event's own millisecond included)
+    whose maker side and price are those of a side's best bid are summed; if they make up `share` of the
+    level as it was (traded plus what is left), the side does not rest at that price for `cool_ms`.
+    `quote` is bool (rest at the best price) or int prices as from `exit_prices`."""
+    out = quote.copy()
+    ts = e["ts"]
+    if trades["ts"].size == 0 or ts.size == 0:
+        return out
+    t0 = int(min(ts.min(), trades["ts"].min())) - 1
+    for s, best, size in ((YES, e["bid"], e["bid_size"]), (NO, 1000 - e["ask"], e["ask_size"])):
+        m = trades["taker_yes"] == (s == NO)                    # a yes taker eats the no bids
+        tp = np.where(s == NO, 1000 - trades["price"][m], trades["price"][m]).astype(np.int64)
+        key = tp * 10**13 + (trades["ts"][m] - t0)
+        o = np.argsort(key, kind="stable")
+        key, cum = key[o], np.concatenate([[0], np.cumsum(trades["size"][m][o])])
+        b = best.astype(np.int64)
+        hi = np.searchsorted(key, b * 10**13 + (ts - t0) + 1000, side="left")
+        lo = np.searchsorted(key, b * 10**13 + (ts - t0) - int(window_ms * 1000) + 1000, side="left")
+        vol = cum[hi] - cum[lo]
+        hit = (vol > 0) & (vol >= share * (vol + size))
+        resting = out[:, s] if out.dtype == bool else out[:, s] == b
+        trig = np.flatnonzero(hit & resting)
+        if trig.size == 0:
+            continue
+        # Block the trigger's price until the cooldown ends; a later trigger extends it.
+        until = np.full(ts.size, -1, np.int64)
+        until[trig] = ts[trig] + int(cool_ms * 1000)
+        blocked_price = np.zeros(ts.size, np.int64)
+        blocked_price[trig] = b[trig]
+        idx = np.maximum.accumulate(np.where(until >= 0, np.arange(ts.size), 0))
+        active = (until[idx] >= ts) & (np.arange(ts.size) >= trig[0])
+        same = blocked_price[idx] == b if out.dtype == bool else blocked_price[idx] == out[:, s]
+        kill = active & same
+        out[kill, s] = False if out.dtype == bool else 0
     return out
 
 

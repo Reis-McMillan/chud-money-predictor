@@ -22,7 +22,7 @@
 
 use crate::book::{Book, Rows, Steps, Touch, NO, ONE, YES};
 use std::collections::VecDeque;
-use crate::queue::{self, CancelModel, Resting, Trades};
+use crate::queue::{self, CancelModel, Fifo, Resting, Trades};
 
 /// Rest at the best price of the side.
 pub const BEST: i32 = -1;
@@ -153,6 +153,8 @@ struct Sim<'a> {
     rng: u64,
     /// The position as (engine time bought, size), oldest first.
     lots: VecDeque<(i64, i64)>,
+    /// The levels order by order, for [`CancelModel::Matched`].
+    fifo: Option<Fifo>,
 }
 
 impl Sim<'_> {
@@ -190,7 +192,8 @@ impl Sim<'_> {
             }
             self.out.orders += 1;
             let ahead = steps.book.size[s][price as usize];
-            let q = Resting { price, left: size, ahead };
+            let seq = self.fifo.as_ref().map_or(0, |f| f.back());
+            let q = Resting { price, left: size, ahead, seq };
             self.live[s] = Some(Order { q, est: q, placed: d.at, event: d.event });
         }
     }
@@ -288,7 +291,8 @@ pub fn run(rows: &Rows, trades: &Trades, entry: &[i32], exit: &[i32], values: Op
     }
     let mut steps = Steps::new(rows);
     let rng = if let CancelModel::Random(seed) = p.cancels { seed } else { 0 };
-    let mut sim = Sim { p, live: [None; 2], done: [i64::MIN; 2], out: Outcome::default(), pos: 0, filled: [0; 2], rng, lots: VecDeque::new() };
+    let mut sim = Sim { p, live: [None; 2], done: [i64::MIN; 2], out: Outcome::default(), pos: 0, filled: [0; 2], rng, lots: VecDeque::new(),
+        fifo: (p.cancels == CancelModel::Matched).then(Fifo::new) };
     let mut queue: std::collections::VecDeque<Decision> = Default::default();
     let mut last = Touch::default();
     let (mut t, mut event) = (0usize, 0usize);
@@ -306,6 +310,9 @@ pub fn run(rows: &Rows, trades: &Trades, entry: &[i32], exit: &[i32], values: Op
             }
             let (s, price) = trades.maker(t);
             sim.trade(ts, s, price, trades.size[t]);
+            if let Some(f) = sim.fifo.as_mut() {
+                f.trade(s, price, trades.size[t]);
+            }
             if ts >= step.ts {
                 credit.push((s, price, trades.size[t]));
             }
@@ -323,9 +330,15 @@ pub fn run(rows: &Rows, trades: &Trades, entry: &[i32], exit: &[i32], values: Op
                     sim.out.resting[s] += step.ts - o.placed;
                 }
             }
+            if let Some(f) = sim.fifo.as_mut() {
+                f.snapshot(rows, &step);
+            }
         } else if steps.book.ready {
-            queue::cancels(rows, &step, &steps.book, &mut credit, &mut cancels);
+            queue::cancels(rows, &step, &steps.book, &mut credit, &mut cancels, sim.fifo.as_mut());
             cancels.iter().for_each(|c| sim.cancel(c));
+            if let Some(f) = sim.fifo.as_mut() {
+                f.joins(rows, &step);
+            }
         }
         credit.clear();
         steps.apply(&step);
@@ -453,6 +466,19 @@ mod tests {
         assert_eq!(o.fills[0].size, 10);
         let o = w().run(|_| [true, false], Params { cancels: CancelModel::Optimistic, ..params() });
         assert_eq!(o.fills[0].size, 10);
+    }
+
+    #[test]
+    fn matched_cancels_know_whether_the_order_was_ahead() {
+        // 100 from the snapshot and 40 more at 5 ms are ahead of us (we join at 21 ms); 60 join behind at
+        // 50 ms. The 40 cancel at 60 ms: only the order-by-order queue moves us up, then 105 trade.
+        let w = World::new().delta(5, 0, 400, 40).delta(50, 0, 400, 60).delta(60, 0, 400, -40).sell(80, 400, 105);
+        let got = |cancels| w.run(|_| [true, false], Params { cancels, ..params() }).fills.iter().map(|f| f.size).sum::<i64>();
+        assert_eq!(got(CancelModel::Matched), 5);
+        assert_eq!(got(CancelModel::Pessimistic), 0);
+        // Had the cancel been the order behind us, nothing would change.
+        let w = World::new().delta(5, 0, 400, 40).delta(50, 0, 400, 60).delta(60, 0, 400, -60).sell(80, 400, 105);
+        assert_eq!(w.run(|_| [true, false], Params { cancels: CancelModel::Matched, ..params() }).fills.len(), 0);
     }
 
     #[test]

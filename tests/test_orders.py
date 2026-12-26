@@ -176,3 +176,26 @@ def test_every_encoder_learns_and_reloads(world, arch, tmp_path):
     back = orders.load_orders(tmp_path / "m.pt", device="cpu")
     with torch.no_grad():
         assert all(torch.equal(u, v) for u, v in zip(full(x[:4], g[:4], f[:4]), back(x[:4], g[:4], f[:4]), strict=True))
+
+
+def test_other_horizons_label_train_and_reload(world, tmp_path):
+    p, _, store, o = world
+    marks_s, hold_s = (0.25, 1), 1
+    names = orders.mark_names(marks_s, hold_s)
+    assert names == ("0.25s", "1s", "out1")
+    assert orders.build_day(p / "raw", p / "events", tmp_path / "o1", DAY, jobs=1, marks_s=marks_s, hold_s=hold_s) == 1
+    o1 = orders.Orders(store, tmp_path / "o1", [DAY], CFG.context, names)
+    assert o1.c["mark"].shape[-1] == 3 and torch.equal(o1.c["fill"], o.c["fill"])     # the same orders, other marks
+    # The 1 s mid mark is the same in both label sets.
+    assert torch.equal(o1.c["mark"][..., 1], o.c["mark"][..., orders.MARKS.index("1s")])
+    with pytest.raises(ValueError, match="marks"):
+        orders.Orders(store, tmp_path / "o1", [DAY], CFG.context)
+    m = orders.OrderModel(orders.encoder("mlp", CFG), CFG, width=32, n_marks=len(names))
+    x, g, f, *_ = orders.batch(store, o1, torch.arange(64), CFG)
+    assert m(x, g, f)[1].shape == (64, 8, 3)
+
+
+def test_transformer_size_is_configurable():
+    small, big = (orders.encoder("transformer", CFG, None, w, n, 4) for w, n in ((32, 1), (64, 2)))
+    assert (small.dim, len(small.blocks), big.dim, len(big.blocks)) == (96, 1, 192, 2)
+    assert sum(p.numel() for p in small.parameters()) < sum(p.numel() for p in big.parameters())

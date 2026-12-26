@@ -18,7 +18,7 @@ from .metrics import bootstrap_ratio
 from .model import QuantileDiT
 from .orders import GRID
 from .store import Store, tick
-from .strategy import MARKOUTS_S, Policy, exit_prices, quotes, score
+from .strategy import MARKOUTS_S, Policy, exit_prices, pull, quotes, score
 from .windows import iter_hours, load_hour
 
 log = logging.getLogger(__name__)
@@ -110,9 +110,11 @@ def _hour(raw: Path, hour: datetime, forecasts: Path | None, values: Path | None
             else:
                 rows.append({"ticker": w.ticker, "day": w.day, "problem": "no values"})
                 continue
+            if pol.pull:
+                q = pull(e, w.trades, q, *pol.pull)
             f = w.simulate(q, **kw, data_delay_ms=s.data_delay_ms, order_delay_ms=s.order_delay_ms, size=s.size, max_pos=s.max_pos, queue=s.queue, max_hold_s=s.max_hold_s)
             rows.append({"ticker": w.ticker, "day": w.day, "problem": None, "policy": pol.label, "data_ms": s.data_delay_ms, "order_ms": s.order_delay_ms,
-                         "queue": s.queue, "hold_s": s.max_hold_s, "left": left_over(f), **score(w, e, f)})
+                         "queue": s.queue, "hold_s": s.max_hold_s, "size": s.size, "left": left_over(f), **score(w, e, f)})
     return rows
 
 

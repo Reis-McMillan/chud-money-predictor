@@ -21,6 +21,7 @@ fn cancel_model(queue: &str, seed: u64) -> PyResult<CancelModel> {
         "random" => CancelModel::Random(seed),
         "pro rata" => CancelModel::ProRata,
         "optimistic" => CancelModel::Optimistic,
+        "matched" => CancelModel::Matched,
         q => return Err(err(format!("unknown queue model {q:?}"))),
     })
 }

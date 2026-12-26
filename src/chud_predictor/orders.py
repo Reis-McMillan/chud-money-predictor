@@ -41,10 +41,15 @@ FILL_MS = (100, 300, 1000, 3000, 10_000)
 MARKS_S = (1, 3, 5, 10)
 HOLD_S = 5
 #: The last mark: sold at the bid `HOLD_S` (plus a 50 ms order delay) after the fill, less the taker fee.
-MARKS = (*(f"{s}s" for s in MARKS_S), f"out{HOLD_S}")
+def mark_names(marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> tuple[str, ...]:
+    """Names of the value outputs: the mid marks, then the sale `hold_s` after the fill."""
+    return (*(f"{s:g}s" for s in marks_s), f"out{hold_s:g}")
+
+
+MARKS = mark_names()
 OUT_DELAY_US = 50_000
 QUEUE = "pessimistic"
-SELECT_ON = f"out{HOLD_S}"             # checkpoints are kept by the gain at this mark
+SELECT_ON = MARKS[-1]                   # checkpoints are kept by the gain at the last mark, the sale
 #: Shares of the level ahead at which forecasts are written; an order sent now is one more column.
 GRID = (0.0, 0.1, 0.25, 0.5, 0.75, 1.0)
 DELAY_MS = (10, 110)          # round trip, uniform
@@ -58,7 +63,7 @@ ORDER_FEATURES = 12
 
 # -- labels ------------------------------------------------------------------------------------------
 
-def _hour(raw: Path, hour, every: int) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
+def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
     out = {}
     for w in load_hour(raw, hour):
         if w.problem:
@@ -81,26 +86,27 @@ def _hour(raw: Path, hour, every: int) -> dict[str, dict[str, np.ndarray]]:  # n
         r = w.order_labels(np.repeat(ok, M), side.ravel(), share.ravel(), delay.ravel(), np.array(FILL_MS) * 1000, price=np.where(real, price, 0).ravel(), queue=QUEUE)
         out[w.ticker] = {
             "row": ok, "share": share, "offset": offset, "delay": delay[:, 0].astype(np.int32), "ok": (r["status"] == 0).reshape(n, M) & real,
-            "fill": (r["filled"].reshape(n, M, -1) / 1000).astype(np.float32), "mark": marks(w, e, r["first"], side.ravel(), price.ravel()).reshape(n, M, -1),
+            "fill": (r["filled"].reshape(n, M, -1) / 1000).astype(np.float32), "mark": marks(w, e, r["first"], side.ravel(), price.ravel(), marks_s, hold_s).reshape(n, M, -1),
         }
     return out
 
 
-def marks(w, e: dict[str, np.ndarray], first: np.ndarray, side: np.ndarray, price: np.ndarray) -> np.ndarray:  # noqa: ANN001
-    """(n, len(MARKS)) value of a fill at engine time `first` ($0.001 per contract, 0 where there is none): the mid
-    `MARKS_S` later less the price, then the bid of our side `HOLD_S` later less the price and the taker fee.
+def marks(w, e: dict[str, np.ndarray], first: np.ndarray, side: np.ndarray, price: np.ndarray,  # noqa: ANN001
+          marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> np.ndarray:
+    """(n, len(marks_s) + 1) value of a fill at engine time `first` ($0.001 per contract, 0 where there is none): the mid
+    `marks_s` later less the price, then the bid of our side `hold_s` later less the price and the taker fee.
     After the close the payout stands in for the mid and the bid."""
     mid = (e["bid"] + e["ask"]) / 2
     yes = side == 0
     pay = np.where(yes, 1000.0 * w.yes_won, 1000.0 * (not w.yes_won)) - price
-    out = np.zeros((first.size, len(MARKS)), np.float32)
+    out = np.zeros((first.size, len(marks_s) + 1), np.float32)
     hit = first >= 0
     f, y, px, py = first[hit], yes[hit], price[hit], pay[hit]
-    for k, s in enumerate(MARKS_S):
-        at = f + s * US
+    for k, s in enumerate(marks_s):
+        at = f + round(s * US)
         later = mid[np.searchsorted(e["ts"], at, side="right") - 1]
         out[hit, k] = np.where(at >= w.close_us, py, np.clip(np.where(y, later - px, 1000 - px - later), -CLIP, CLIP))
-    at = f + HOLD_S * US + OUT_DELAY_US
+    at = f + round(hold_s * US) + OUT_DELAY_US
     j = np.searchsorted(e["ts"], at, side="right") - 1
     bid = np.where(y, e["bid"][j], 1000 - e["ask"][j]).astype(np.float64)
     fee = 70 * (bid / 1000) * (1 - bid / 1000)
@@ -108,13 +114,13 @@ def marks(w, e: dict[str, np.ndarray], first: np.ndarray, side: np.ndarray, pric
     return out
 
 
-def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, jobs: int = 12) -> int:
+def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, jobs: int = 12, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> int:
     """Label one day. `row` counts from the day's first cached event. Returns how many markets have labels."""
     path = out / f"date={day}.npz"
     if path.exists():
         return len(np.load(path)["markets"])
     with ProcessPoolExecutor(jobs, mp_context=get_context("spawn")) as ex:
-        got = {k: v for part in ex.map(partial(_hour, raw, every=every), iter_hours(raw, day, day)) for k, v in part.items()}
+        got = {k: v for part in ex.map(partial(_hour, raw, every=every, marks_s=marks_s, hold_s=hold_s), iter_hours(raw, day, day)) for k, v in part.items()}
     meta = json.loads((events / f"date={day}" / "meta.json").read_text())
     at, parts, names = 0, [], []
     for w in meta["windows"]:
@@ -125,14 +131,14 @@ def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, job
         at += w["n"]
     if parts:
         out.mkdir(parents=True, exist_ok=True)
-        np.savez(path, markets=np.array(names), **{k: np.concatenate([p[k] for p in parts]) for k in parts[0]})
+        np.savez(path, markets=np.array(names), marks=np.array(mark_names(marks_s, hold_s)), **{k: np.concatenate([p[k] for p in parts]) for k in parts[0]})
     return len(parts)
 
 
 class Orders:
     """Labelled orders over a `Store` of the same days. They stay in main memory; the GPU is full of events."""
 
-    def __init__(self, store: Store, root: Path, days: list[date], context: int):
+    def __init__(self, store: Store, root: Path, days: list[date], context: int, names: tuple[str, ...] = MARKS):
         cols: dict[str, list[Tensor]] = {}
         self.days = []
         starts: dict[str, int] = {}
@@ -144,6 +150,9 @@ class Orders:
                 continue
             self.days.append(d)
             z = np.load(path)
+            got = tuple(z["marks"].tolist()) if "marks" in z else MARKS       # files from before `marks` was saved
+            if got != tuple(names):
+                raise ValueError(f"{path} has marks {got}, not {tuple(names)}")
             for k in ("row", "share", "offset", "delay", "ok", "fill", "mark"):
                 v = z[k] + starts[str(d)] if k == "row" else z[k]
                 # Compact, so months of labels fit next to the events: see `batch` for the way back.
@@ -249,26 +258,27 @@ class TransformerEncoder(nn.Module):
 ARCHS = ("dit", "mlp", "transformer")
 
 
-def encoder(arch: str, cfg: ModelConfig, trunk: QuantileDiT | None = None) -> nn.Module:
+def encoder(arch: str, cfg: ModelConfig, trunk: QuantileDiT | None = None, width: int = 256, layers: int = 4, heads: int = 8) -> nn.Module:
+    """`width`, `layers` and `heads` size the transformer only."""
     if arch == "dit":
         return DitEncoder(trunk if trunk is not None else QuantileDiT(cfg))
     if arch == "mlp":
         return MLPEncoder(cfg)
     if arch == "transformer":
-        return TransformerEncoder(cfg)
+        return TransformerEncoder(cfg, width, layers, heads)
     raise ValueError(f"unknown architecture {arch!r}, expected one of {ARCHS}")
 
 
 class OrderModel(nn.Module):
     """An encoder of the book, read once per event, and a small head evaluated per order."""
 
-    def __init__(self, enc: nn.Module, cfg: ModelConfig, width: int = 384):
+    def __init__(self, enc: nn.Module, cfg: ModelConfig, width: int = 384, n_marks: int = len(MARKS)):
         super().__init__()
-        self.enc, self.cfg = enc, cfg
+        self.enc, self.cfg, self.n_marks = enc, cfg, n_marks
         self.pool = nn.Linear(enc.dim, width)
         self.order = nn.Linear(ORDER_FEATURES, width)
         self.mlp = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU())
-        self.out = nn.Linear(width, len(FILL_MS) + len(MARKS))
+        self.out = nn.Linear(width, len(FILL_MS) + n_marks)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
@@ -277,17 +287,19 @@ class OrderModel(nn.Module):
         o = self.order(orders)
         z = self.pool(self.enc(events, glob))[:, None]
         x = self.mlp(z * (1 + o) + o)
-        return self.out(x).float().split([len(FILL_MS), len(MARKS)], -1)
+        return self.out(x).float().split([len(FILL_MS), self.n_marks], -1)
 
 
-def loss_fn(logit: Tensor, value: Tensor, fill: Tensor, mark: Tensor, ok: Tensor, scale: Tensor | None = None) -> tuple[Tensor, Tensor]:
+def loss_fn(logit: Tensor, value: Tensor, fill: Tensor, mark: Tensor, ok: Tensor, scale: Tensor | None = None, weight: Tensor | None = None) -> tuple[Tensor, Tensor]:
     """Fill: cross entropy per horizon. Value: squared error per mark in cents, weighted by the share filled by the
     last horizon and divided by `scale`, the spread of each mark, so that settlement does not drown out the rest."""
     w = ok[..., None].float().expand_as(fill)
     f = (F.binary_cross_entropy_with_logits(logit, fill, reduction="none") * w).sum() / w.sum().clamp_min(1)
     wf = (ok.float() * fill[..., -1])[..., None]
     err = (value - mark / 10) ** 2 / (1.0 if scale is None else scale ** 2)
-    v = (err * wf).sum() / (wf.sum() * len(MARKS)).clamp_min(1)
+    if weight is None:
+        return f, (err * wf).sum() / (wf.sum() * value.shape[-1]).clamp_min(1)
+    v = (err * wf * weight).sum() / (wf.sum() * weight.sum()).clamp_min(1)
     return f, v
 
 
@@ -310,6 +322,24 @@ class OrderConfig:
     eval_every: int = 1000
     val_rows: int = 400_000
     seed: int = 0
+    #: seconds after a fill at which it is marked to the mid, and the holding limit of the last mark
+    marks_s: tuple[float, ...] = MARKS_S
+    hold_s: float = HOLD_S
+    #: weight of each mark in the value loss, None for all alike; 0 leaves a mark untrained
+    mark_weight: tuple[float, ...] | None = None
+    #: size of the transformer encoder and of the per-order head
+    width: int = 256
+    layers: int = 4
+    heads: int = 8
+    head_width: int = 384
+    #: length of the cosine learning-rate schedule, None for `steps`: longer stops training part way down it
+    decay_steps: int | None = None
+    #: the batch goes through in this many parts, its gradients summed, for models too big for it in one
+    accum: int = 1
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return mark_names(tuple(self.marks_s), self.hold_s)
 
 
 def batch(store: Store, o: Orders, k: Tensor, cfg) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:  # noqa: ANN001
@@ -322,7 +352,7 @@ def batch(store: Store, o: Orders, k: Tensor, cfg) -> tuple[Tensor, Tensor, Tens
 
 
 @torch.no_grad()
-def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192) -> dict:  # noqa: ANN001
+def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192, names: tuple[str, ...] = MARKS) -> dict:  # noqa: ANN001
     ls, vs, fs, ms, oks = [], [], [], [], []
     for part in k.split(size):
         if part.numel() < size:
@@ -340,7 +370,7 @@ def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192) -> 
         bce = lambda p, h=h: float((F.binary_cross_entropy(p.clamp(1e-6, 1 - 1e-6), fill[..., h], reduction="none") * w).sum() / w.sum())  # noqa: E731
         out["fill"][f"{ms_}ms"] = {"share": round(float(base), 4), "skill": round(1 - bce(logit[..., h].sigmoid()) / bce(base.expand_as(w)), 4)}
     wf = (w * fill[..., -1]).double()
-    for k, name in enumerate(MARKS):
+    for k, name in enumerate(names):
         y, v = mark[..., k].double() / 10, value[..., k].double()
         mean = (y * wf).sum() / wf.sum()
         r2 = 1 - ((y - v) ** 2 * wf).sum() / ((y - mean) ** 2 * wf).sum()
@@ -355,7 +385,7 @@ def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192) -> 
         sel = [0, 1, 4, 5]
         row["gain"] = round(float((wf * y * (p > 0))[:, sel].sum() / w[:, sel].sum()), 5)
         out["value"][name] = row
-    out["gain"] = out["value"][SELECT_ON]["gain"]
+    out["gain"] = out["value"][names[-1]]["gain"]          # the sale at the holding limit
     return out
 
 
@@ -367,12 +397,13 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
     days, vdays = ([d for d in day_range(*r) if (orders / f"date={d}.npz").exists()] for r in (cfg.train, cfg.val))
     base_cfg = load(Path(cfg.trunk)).cfg
     torch.manual_seed(cfg.seed)
-    model, ema = (OrderModel(encoder(cfg.arch, base_cfg, load(Path(cfg.trunk)) if cfg.arch == "dit" else None), base_cfg).cuda() for _ in range(2))
+    model, ema = (OrderModel(encoder(cfg.arch, base_cfg, load(Path(cfg.trunk)) if cfg.arch == "dit" else None, cfg.width, cfg.layers, cfg.heads), base_cfg,
+                             width=cfg.head_width, n_marks=len(cfg.names)).cuda() for _ in range(2))
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
     mc = model.cfg
     st, sv = (Store(events, ds, extras=mc.extras) for ds in (days, vdays))
-    tr, va = Orders(st, orders, days, mc.context), Orders(sv, orders, vdays, mc.context)
+    tr, va = Orders(st, orders, days, mc.context, cfg.names), Orders(sv, orders, vdays, mc.context, cfg.names)
     log.info("train %s rows over %d days, val %s rows over %d days", f"{tr.n:,}", len(tr.days), f"{va.n:,}", len(va.days))
     kv = torch.randperm(va.n)[: cfg.val_rows].sort().values
     # Spread of each mark over filled orders, in cents, so that each counts about equally in the loss.
@@ -380,7 +411,9 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
     y, wf = tr.c["mark"][k].float() / 10, (tr.c["fill"][k][..., -1].float() / 255 * tr.c["ok"][k])[..., None]
     mu = (y * wf).sum((0, 1)) / wf.sum((0, 1))
     scale = (((y - mu) ** 2 * wf).sum((0, 1)) / wf.sum((0, 1))).sqrt().clamp_min(0.1).cuda()
-    log.info("mark spread (cents): %s", dict(zip(MARKS, [round(x, 2) for x in scale.tolist()], strict=True)))
+    mw = None if cfg.mark_weight is None else torch.tensor(cfg.mark_weight, dtype=torch.float32).cuda()
+    assert mw is None or mw.numel() == len(cfg.names), cfg.mark_weight
+    log.info("mark spread (cents): %s", dict(zip(cfg.names, [round(x, 2) for x in scale.tolist()], strict=True)))
     lr_enc = cfg.lr_trunk if cfg.arch == "dit" else cfg.lr_encoder
     model.enc.requires_grad_(lr_enc > 0)
     head = [p for n, p in model.named_parameters() if not n.startswith("enc.")]
@@ -390,28 +423,30 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
     net, enet = torch.compile(model), torch.compile(ema)
     best, hist, run, t0 = -math.inf, [], None, time.time()
     for step in range(1, cfg.steps + 1):
-        s = min(step / 300, 0.5 * (1 + math.cos(math.pi * step / cfg.steps)) + 0.02)
+        s = min(step / 300, 0.5 * (1 + math.cos(math.pi * min(step / (cfg.decay_steps or cfg.steps), 1))) + 0.02)
         for g, b in zip(opt.param_groups, base, strict=True):
             g["lr"] = b * s
-        x, g_, f, fill, mark, ok = batch(st, tr, torch.randint(tr.n, (cfg.batch,)), mc)
-        with torch.autocast("cuda", torch.bfloat16):
-            a, b_ = net(x, g_, f)
-        lf, lv = loss_fn(a, b_, fill, mark, ok, scale)
-        loss = lf + lv
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        lf = lv = 0.0
+        for part in torch.randint(tr.n, (cfg.batch,)).chunk(cfg.accum):
+            x, g_, f, fill, mark, ok = batch(st, tr, part, mc)
+            with torch.autocast("cuda", torch.bfloat16):
+                a, b_ = net(x, g_, f)
+            pf, pv = loss_fn(a, b_, fill, mark, ok, scale, mw)
+            ((pf + pv) / cfg.accum).backward()
+            lf, lv = lf + pf.detach() / cfg.accum, lv + pv.detach() / cfg.accum
         if torch.isfinite(torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.grad is not None], 1.0)):
             opt.step()
         with torch.no_grad():
             d = min(cfg.ema, (step + 1) / (step + 10))
             for a_, c_ in zip(ema.parameters(), model.parameters(), strict=True):
                 a_.lerp_(c_, 1 - d)
-        cur = torch.stack([lf.detach(), lv.detach()])
+        cur = torch.stack([lf, lv])
         run = cur if run is None else run.lerp(cur, 0.01)
         if step % 250 == 0:
             log.info("step %d  fill %.4f  value %.4f  %.1f it/s", step, *run.tolist(), step / (time.time() - t0))
         if step % cfg.eval_every == 0 or step == cfg.steps:
-            m = evaluate(enet, sv, va, kv, mc)
+            m = evaluate(enet, sv, va, kv, mc, names=cfg.names)
             hist.append({"step": step, **m})
             log.info("val %s", json.dumps(m))
             (out / "history.json").write_text(json.dumps(hist, indent=1))
@@ -424,7 +459,9 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
 def load_orders(path: Path, device: str = "cuda") -> OrderModel:
     d = torch.load(path, map_location=device, weights_only=True)
     mc = ModelConfig(**d["trunk_config"])
-    m = OrderModel(encoder(d["config"].get("arch", "dit"), mc), mc).to(device)
+    c = d["config"]
+    m = OrderModel(encoder(c.get("arch", "dit"), mc, None, c.get("width", 256), c.get("layers", 4), c.get("heads", 8)), mc,
+                   width=c.get("head_width", 384), n_marks=len(c.get("marks_s", MARKS_S)) + 1).to(device)
     m.load_state_dict(d["model"])
     return m.eval()
 
@@ -432,7 +469,7 @@ def load_orders(path: Path, device: str = "cuda") -> OrderModel:
 @torch.no_grad()
 def write_values(model: OrderModel, store: Store, out: Path, round_trip_ms: tuple[float, ...], size: int = 8192) -> int:
     """Per market and round trip, `<out>/<rt>/<ticker>.npz` with `fill` (events, 2, columns, len(FILL_MS)) and
-    `value` (cents, events, 2, columns, len(MARKS)); NaN before the first full context. Columns: `GRID` shares at the best
+    `value` (cents, events, 2, columns, model.n_marks); NaN before the first full context. Columns: `GRID` shares at the best
     price, an order sent now at the best price, then one sent now at each of `OFFSETS`."""
     net, n, cols = torch.compile(model), 0, len(GRID) + 1 + len(OFFSETS)
     side = torch.tensor([0] * cols + [1] * cols, device=store.device)
@@ -445,7 +482,7 @@ def write_values(model: OrderModel, store: Store, out: Path, round_trip_ms: tupl
             continue
         first = w["start"] + model.cfg.context - 1
         fill = np.full((len(paths), w["n"], 2, cols, len(FILL_MS)), np.nan, np.float16)
-        value = np.full((len(paths), w["n"], 2, cols, len(MARKS)), np.nan, np.float16)
+        value = np.full((len(paths), w["n"], 2, cols, model.n_marks), np.nan, np.float16)
         done = model.cfg.context - 1
         for k in torch.arange(first, max(first, w["stop"]), device=store.device).split(size):
             pad = torch.cat([k, k[-1:].expand(size - k.numel())])

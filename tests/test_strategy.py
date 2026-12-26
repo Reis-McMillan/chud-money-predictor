@@ -40,3 +40,22 @@ def test_model_policy_uses_the_expected_edge_per_side():
     assert quotes(Policy("index", 1.0), e, index_ret=np.array([0, -2, 2, 0.5])).tolist() == [[True, True], [False, True], [True, False], [True, True]]
     with pytest.raises(ValueError):
         quotes(Policy("nope"), e)
+
+
+def test_pull_takes_the_best_price_away_after_trades_eat_the_level():
+    import numpy as np
+
+    from chud_predictor.strategy import pull
+
+    ms = 1000
+    e = {"ts": np.array([0, 10, 12, 20, 2000]) * ms, "bid": np.array([500] * 5), "ask": np.array([520] * 5),
+         "bid_size": np.array([1000, 700, 700, 700, 700]), "ask_size": np.array([1000] * 5)}
+    # A yes seller takes 300 of the 1000 at the 50c yes bid at 10 ms; a yes buyer takes 10 of the no bid.
+    trades = {"ts": np.array([10, 10]) * ms, "price": np.array([500, 520]), "size": np.array([300, 10]), "taker_yes": np.array([False, True])}
+    q = np.ones((5, 2), bool)
+    out = pull(e, trades, q, 0.2, 5, 15)
+    assert out[:, 0].tolist() == [True, False, False, False, True]      # 300 / 1000 >= 20%: off from 10 ms to 25 ms
+    assert out[:, 1].all()                                              # 10 / 1010 is too little
+    prices = np.stack([np.array([500, 500, 490, 500, 500]), np.zeros(5, int)], 1)
+    out = pull(e, trades, prices, 0.2, 5, 15)
+    assert out[:, 0].tolist() == [500, 0, 490, 0, 500]                  # a deeper order is left alone
