@@ -1,0 +1,20 @@
+[package]
+name = "chud-replay"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "chud_replay"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.26", features = ["abi3-py312", "extension-module"], optional = true }
+numpy = { version = "0.26", optional = true }
+
+[features]
+# The Python bindings; off for `cargo test`, so the core needs no libpython.
+python = ["dep:pyo3", "dep:numpy"]
+
+[profile.release]
+lto = true
+codegen-units = 1

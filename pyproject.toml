@@ -1,23 +1,23 @@
 [project]
 name = "chud-money-predictor"
-version = "0.1.0"
-description = "Zero-shot TimesFM 3.0 forecasts of the BRTI Bitcoin index, backtested as a Kalshi 15-minute trader."
+version = "0.2.0"
+description = "Event-driven forecasts of the Kalshi BTC 15-minute order book, and a replay engine for resting-order strategies."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "typer>=0.15",
   "polars>=1.20",
+  "pyarrow>=17",
   "httpx>=0.28",
   "python-dotenv>=1.0",
   "numpy>=1.26.4",
-  "timesfm==3.0.2",
+  "chud-replay",
 ]
 
 [project.optional-dependencies]
-# Exactly one of `cpu` / `rocm` is selected per machine (they conflict, see [tool.uv]).
+# Exactly one of `cpu` / `cuda` is selected per machine (they conflict, see [tool.uv]).
 cpu = ["torch>=2.6"]
-rocm = ["torch>=2.6", "triton-rocm; sys_platform == 'linux'"]
-viz = ["matplotlib>=3.9"]
+cuda = ["torch>=2.6"]
 
 [project.scripts]
 chudp = "chud_predictor.cli:app"
@@ -35,30 +35,28 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [[tool.uv.index]]
-# MI300X. Change the ROCm version to match the box's driver stack, then `uv lock`.
-name = "pytorch-rocm"
-url = "https://download.pytorch.org/whl/rocm7.2"
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.uv.sources]
+chud-replay = { path = "rust" }
 torch = [
   { index = "pytorch-cpu", extra = "cpu" },
-  { index = "pytorch-rocm", extra = "rocm" },
+  { index = "pytorch-cuda", extra = "cuda" },
 ]
-# The ROCm torch wheel depends on this package (torch >=2.11 renamed it from pytorch-triton-rocm),
-# which only exists on the ROCm index.
-triton-rocm = [{ index = "pytorch-rocm", extra = "rocm" }]
 
 [tool.uv]
-conflicts = [[{ extra = "cpu" }, { extra = "rocm" }]]
+# Ships the C headers torch.compile needs, unlike a bare system Python.
+python-preference = "only-managed"
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff>=0.9"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not slow' --timeout=300"
-markers = ["slow: needs the real TimesFM weights; run with CHUDP_SLOW=1 uv run pytest -m slow"]
+addopts = "--timeout=300"
 
 [tool.ruff]
 line-length = 130

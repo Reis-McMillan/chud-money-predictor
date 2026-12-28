@@ -1,3 +1,3 @@
-"""TimesFM 3.0 forecasts of the BRTI Bitcoin index, backtested as a Kalshi 15-minute trader."""
+"""Event-driven forecasts of the Kalshi KXBTC15M order book, and a replay engine for resting orders."""
 
 __version__ = "0.1.0"

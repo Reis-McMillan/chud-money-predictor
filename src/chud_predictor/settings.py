@@ -34,43 +34,39 @@ class Settings:
     auth_file: Path = Path(".auth/session.json")       # written by `chudp auth login`
     # local paths / compute
     data_dir: Path = Path("data")
-    hf_home: Path = Path("models")
-    device: str | None = None
+    # archive of old days (Google Cloud Storage), read with the gcloud CLI's own login
+    archive_bucket: str = "questdb-offload"
+    archive_service_account: str | None = None          # impersonated when set
 
     @property
     def raw_dir(self) -> Path:
-        """Raw BRTI ticks, one Parquet per UTC day."""
-        return self.data_dir / "raw" / "brti"
+        """Raw tables, `<table>/date=YYYY-MM-DD/HH.parquet`, plus Kalshi markets and trades."""
+        return self.data_dir / "raw"
 
     @property
-    def contracts_raw_dir(self) -> Path:
-        """Raw Kalshi KXBTC15M 1-minute candles, one Parquet per UTC day."""
-        return self.data_dir / "raw" / "contracts"
-
-    def raw_dir_for(self, source: str) -> Path:
-        return {"brti": self.raw_dir, "contracts": self.contracts_raw_dir}[source]
+    def events_dir(self) -> Path:
+        """Touch events per day, built from the raw tables."""
+        return self.data_dir / "events"
 
     @property
-    def processed_dir(self) -> Path:
-        return self.data_dir / "processed"
+    def coinbase_dir(self) -> Path:
+        """Coinbase quotes in order of arrival."""
+        return self.data_dir / "coinbase"
 
     @property
-    def backtests_dir(self) -> Path:
-        return self.data_dir / "backtests"
+    def orders_dir(self) -> Path:
+        """Labelled hypothetical orders for the fill-aware model."""
+        return self.data_dir / "orders"
 
     @property
-    def finetune_dir(self) -> Path:
-        return self.data_dir / "finetune"
+    def runs_dir(self) -> Path:
+        return self.data_dir / "runs"
 
 
 def load_settings(env_file: Path | None = Path(".env"), data_dir: Path | None = None) -> Settings:
     """Load `.env` (if present) then the process environment. Explicit env vars win over .env."""
     if env_file is not None and env_file.exists():
         load_dotenv(env_file, override=False)
-
-    hf_home = Path(os.environ.get("HF_HOME", "models"))
-    # Make the HuggingFace cache project-local unless the user already pointed it elsewhere.
-    os.environ.setdefault("HF_HOME", str(hf_home.resolve()))
 
     env = os.environ.get
     return Settings(
@@ -83,6 +79,6 @@ def load_settings(env_file: Path | None = Path(".env"), data_dir: Path | None = 
         verys_redirect_uri=env("CHUDP_VERYS_REDIRECT_URI", Settings.verys_redirect_uri),
         auth_file=Path(env("CHUDP_AUTH_FILE", str(Settings.auth_file))),
         data_dir=data_dir or Path(env("CHUDP_DATA_DIR", "data")),
-        hf_home=hf_home,
-        device=env("CHUDP_DEVICE") or None,
+        archive_bucket=env("CHUDP_ARCHIVE_BUCKET", Settings.archive_bucket),
+        archive_service_account=env("CHUDP_ARCHIVE_SERVICE_ACCOUNT") or None,
     )
