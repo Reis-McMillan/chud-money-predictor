@@ -48,3 +48,9 @@ def test_sync_only_reads_the_bucket(tmp_path):
     assert cmd[:5] == ["gcloud", "storage", "rsync", "-r", "gs://bucket/index_values_live"]
     assert cmd[5] == str(tmp_path / "index_values_live") and cmd[6] == "--impersonate-service-account=sa@x"
     assert not any("delete" in c for c in cmd)
+
+
+def test_a_table_the_backend_lacks_is_skipped(api, fake_api, tmp_path):
+    fake_api.tables[BRTI.table] = index_rows(T0, 3600)
+    assert fill_from_api(api, tmp_path, TABLES["binance-book"]) == {"fetched": 0, "empty": 0, "failed": 0, "rows": 0}
+    assert not fake_api.data_requests

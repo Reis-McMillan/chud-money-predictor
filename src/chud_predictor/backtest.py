@@ -18,7 +18,7 @@ from .metrics import bootstrap_ratio
 from .model import QuantileDiT
 from .orders import GRID
 from .store import Store, tick
-from .strategy import MARKOUTS_S, Policy, exit_prices, pull, quotes, score
+from .strategy import MARKOUTS_S, Policy, exit_prices, plan_exits, plan_sizes, pull, quotes, score
 from .windows import iter_hours, load_hour
 
 log = logging.getLogger(__name__)
@@ -85,13 +85,27 @@ def _hour(raw: Path, hour: datetime, forecasts: Path | None, values: Path | None
             fc = np.load(p)
         ret = index_features(w, e["ts"])[:, 1].astype(np.float64)
         vals: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+        plans: dict[float, dict[str, np.ndarray]] = {}
         if values is not None:
             for rt in {s.data_delay_ms + s.order_delay_ms for s in scenarios}:
                 p = values / f"{rt:g}" / f"{w.ticker}.npz"
                 if p.exists():
                     z = np.load(p)
-                    vals[rt] = z["value"].astype(np.float32) * 10, z["fill"].astype(np.float32)       # cents -> $0.001
+                    if "size" in z:                                                                    # a sized model's plan
+                        plans[rt] = {k: z[k] for k in z.files}
+                    else:
+                        vals[rt] = z["value"].astype(np.float32) * 10, z["fill"].astype(np.float32)       # cents -> $0.001
         for pol, s in ((p, s) for p in policies for s in scenarios):
+            if pol.kind == "sized":
+                if (rt := s.data_delay_ms + s.order_delay_ms) not in plans:
+                    rows.append({"ticker": w.ticker, "day": w.day, "problem": "no plan"})
+                    continue
+                exits, buckets = plan_exits(pol, e, plans[rt])
+                f = w.simulate_ladder(plan_sizes(pol, plans[rt]), exits=exits, buckets=buckets, data_delay_ms=s.data_delay_ms, order_delay_ms=s.order_delay_ms,
+                                      max_pos=pol.max_pos or s.max_pos, queue=s.queue, max_hold_s=s.max_hold_s)
+                rows.append({"ticker": w.ticker, "day": w.day, "problem": None, "policy": pol.label, "data_ms": s.data_delay_ms, "order_ms": s.order_delay_ms,
+                             "queue": s.queue, "hold_s": s.max_hold_s, "size": float(pol.cap), "left": left_over(f), **score(w, e, f)})
+                continue
             if pol.kind not in ("value", "ladder"):
                 kw, q = {}, quotes(pol, e, fc, ret)
             elif (rt := s.data_delay_ms + s.order_delay_ms) in vals:
@@ -133,14 +147,19 @@ def run(raw: Path, start: date, end: date, policies: list[Policy], scenarios: li
 
 def summarise(df: pl.DataFrame) -> pl.DataFrame:
     """Per policy and scenario: dollars per market with 95% day-block intervals, and cents per contract."""
-    key = ["queue", "data_ms", "order_ms", *(["hold_s"] if "hold_s" in df.columns else []), "policy"]
+    key = ["queue", "data_ms", "order_ms", *(c for c in ("hold_s", "size") if c in df.columns), "policy"]
     money = ["settle", *(f"mark{s}" for s in MARKOUTS_S)]
-    daily = df.group_by(*key, "day").agg(pl.len().alias("markets"), pl.col("contracts", "fills", "orders", "cancels", "left", "taker", "fees", *money).sum())
+    more = [c for c in ("level0", "level1", "level2", "level3") if c in df.columns]
+    daily = df.group_by(*key, "day").agg(pl.len().alias("markets"), pl.col("contracts", "fills", "orders", "cancels", "left", "taker", "fees", *money, *more).sum(),
+                                         pl.col("capital").max())
     rows = []
     for k, g in daily.group_by(key, maintain_order=True):
         m, c = g["markets"].to_numpy(), g["contracts"].to_numpy()
         row = dict(zip(key, k, strict=True)) | {"days": g.height, "markets": int(m.sum()), "contracts": c.sum() / m.sum(), "orders": g["orders"].sum() / m.sum(), "left": g["left"].sum() / m.sum(),
-                                                 "taker": g["taker"].sum() / m.sum(), "fees": g["fees"].sum() / m.sum()}
+                                                 "taker": g["taker"].sum() / m.sum(), "fees": g["fees"].sum() / m.sum(),
+                                                 # most ever paid for a position, and the spread of a day's profit
+                                                 "capital": g["capital"].max(), "day_usd": g["settle"].mean(), "day_sd": g["settle"].std() if g.height > 1 else None}
+        row |= {c: (g[c].fill_null(0).sum() / m.sum()) for c in more}
         for col in ("mark10", "settle"):
             v = g[col].to_numpy()
             lo, hi = bootstrap_ratio(v[:, None], m[:, None])

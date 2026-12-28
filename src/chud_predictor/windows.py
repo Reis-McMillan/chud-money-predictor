@@ -88,15 +88,40 @@ class Window:
             values=None if values is None else np.ascontiguousarray(values, dtype=np.float32).reshape(-1),
             grid=None if grid is None else np.asarray(grid, dtype=np.float32), keep=keep, place=place, max_hold=round(max_hold_s * US))
 
-    def order_labels(self, event: np.ndarray, side: np.ndarray, share: np.ndarray, delay_us: np.ndarray, horizons_us: np.ndarray, *,
-                     size: float = 10, queue: str = "random", seed: int = 0, price: np.ndarray | None = None) -> dict[str, np.ndarray]:
-        """Outcomes of orders never placed, see `rust/src/orders.rs`. `share` < 0: sent on seeing the event.
-        `price`: $0.001 in the side's own terms, the best price if left out."""
+    def simulate_ladder(self, sizes: np.ndarray, *, data_delay_ms: float, order_delay_ms: float, max_pos: float = 100, queue: str = "pessimistic", seed: int = 0,
+                        skip_first_s: float = 30, skip_last_s: float = 60, exits: np.ndarray | None = None, buckets: tuple[float, ...] = (10,), max_hold_s: float = 0.0,
+                        topup: float = 0.25) -> dict[str, np.ndarray]:
+        """Several resting orders a side, see `rust/src/ladder.rs`. `sizes` is (n_events, 2, levels) contracts: what each side rests at its
+        best price and 1, 2 ... ticks behind it after the event. `exits` is (n_events, 2, len(buckets)) int prices ($0.001, own terms; -1
+        best, 0 none): where a side closes a position of about `buckets[b]` contracts. Fills also carry `level` (-1 for exits and
+        forced sales) and `order`, the size the order was placed with."""
+        sizes = np.asarray(sizes)
+        entry = np.ascontiguousarray(np.round(sizes * 100), dtype=np.int32)
+        leave = np.zeros((entry.shape[0], 2, len(buckets)), np.int32) if exits is None else np.ascontiguousarray(exits, dtype=np.int32)
         b, t = self.book, self.trades
+        return chud_replay.simulate_ladder(
+            b["ts"], b["side"], b["price"], b["size"], b["snap"], b["seq"], t["ts"], t["price"], t["size"], t["taker_yes"],
+            entry.reshape(-1), leave.reshape(-1), np.round(np.asarray(buckets, dtype=np.float64) * 100).astype(np.int64), levels=entry.shape[2],
+            data_delay=round(data_delay_ms * 1000), order_delay=round(order_delay_ms * 1000), exit_size=round(max_pos * 100) * 2, max_pos=round(max_pos * 100),
+            queue=queue, seed=self.open_us + seed, start=self.open_us + round(skip_first_s * US), until=self.close_us - round(skip_last_s * US),
+            max_hold=round(max_hold_s * US), topup=topup)
+
+    def order_labels(self, event: np.ndarray, side: np.ndarray, share: np.ndarray, delay_us: np.ndarray, horizons_us: np.ndarray, *,
+                     size: float | np.ndarray = 10, queue: str = "random", seed: int = 0, price: np.ndarray | None = None,
+                     stack: np.ndarray | None = None, marks_us: np.ndarray | None = None, sale_us: int = 0, clip: float = 500.0) -> dict[str, np.ndarray]:
+        """Outcomes of orders never placed, see `rust/src/orders.rs`. `share` < 0: sent on seeing the event.
+        `price`: $0.001 in the side's own terms, the best price if left out. `size`: contracts, one for all or one per order.
+        With `marks_us`, every piece of a fill is also valued (`value`, $0.001 per contract, orders by marks + 1): at the mid
+        `marks_us` after it and, last, sold into the book `sale_us` after it, behind `stack` contracts of ours."""
+        b, t = self.book, self.trades
+        sizes = np.round(np.broadcast_to(np.asarray(size, dtype=np.float64), event.shape) * 100).astype(np.int64)
+        valued = {} if marks_us is None else {
+            "stack": np.round((np.zeros(event.shape) if stack is None else stack) * 100).astype(np.int64), "marks": np.asarray(marks_us, dtype=np.int64),
+            "sale": int(sale_us), "close": self.close_us, "yes_won": bool(self.yes_won), "clip": clip}
         return chud_replay.order_labels(
             b["ts"], b["side"], b["price"], b["size"], b["snap"], b["seq"], t["ts"], t["price"], t["size"], t["taker_yes"],
             event.astype(np.int64), side.astype(np.uint8), (np.zeros_like(event) if price is None else price).astype(np.int32), share.astype(np.float32), delay_us.astype(np.int64), np.asarray(horizons_us, dtype=np.int64),
-            order_size=round(size * 100), queue=queue, seed=self.open_us + seed)
+            order_size=sizes, queue=queue, seed=self.open_us + seed, **valued)
 
 
 def _us(c: str) -> pl.Expr:

@@ -1,6 +1,7 @@
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
+import polars as pl
 import pytest
 import torch
 from market import OPEN, write_coinbase, write_hour
@@ -21,7 +22,7 @@ def root(tmp_path_factory):
     p = tmp_path_factory.mktemp("x")
     write_hour(p / "raw")
     write_coinbase(p / "raw", outage=(300, 400))
-    for name in coinbase.PRODUCTS:
+    for name in ("spot", "perp"):
         assert coinbase.build_day(p / "raw", p / "coinbase", name, DAY) > 10_000
         assert coinbase.build_day(p / "raw", p / "coinbase", name, DAY) == 0
     build_day(p / "raw", p / "events", DAY)
@@ -133,3 +134,33 @@ def test_receive_times_survive_a_late_stamped_snapshot(root):
     e = w.events(1)
     late = w.received(e["ts"]) - e["ts"]
     assert late.min() >= 0 and late.max() < US / 2
+
+
+def test_binance_quotes_take_prices_from_the_ticker_and_depth_from_the_band(tmp_path):
+    """The ticker's `ts` is its arrival; the book is a band, stored as a snapshot and then updates."""
+    stamp, rows, ticks = pl.Datetime("us"), [], []
+    at = lambda ms: OPEN + timedelta(milliseconds=ms)  # noqa: E731
+    bid = 50_000.0
+    for n, ms in enumerate(range(0, 60_000, 100)):
+        # Depth events reach us 60 ms after the exchange's time. The first is the band: levels $2 and $100 from the touch.
+        levels = [("bid", bid, 2.0), ("bid", bid - 2.0, 3.0), ("bid", bid - 100.0, 9.0), ("offer", bid + 0.01, 1.0), ("offer", bid + 100.0, 9.0)] if n == 0 else [("bid", bid, 2.0 + n % 3)]
+        if n == 300:
+            levels.append(("bid", bid - 2.0, 0.0))                          # that level goes
+        rows += [(s, "snapshot" if n == 0 else "update", p, q, n, at(ms + 60), at(ms)) for s, p, q in levels]
+        ticks += [(bid, bid + 0.01, 2.0 + n % 3, 1.0, 10 * n + k, at(ms + 20 * k + 5), at(ms + 20 * k + 5)) for k in range(5)]
+    book = pl.DataFrame(rows, schema={"side": pl.Utf8, "kind": pl.Utf8, "price": pl.Float64, "size": pl.Float64, "sequence_num": pl.Int64, "received_at": stamp, "ts": stamp}, orient="row")
+    tick = pl.DataFrame(ticks, schema={"best_bid": pl.Float64, "best_ask": pl.Float64, "best_bid_qty": pl.Float64, "best_ask_qty": pl.Float64, "update_id": pl.Int64, "received_at": stamp, "ts": stamp}, orient="row")
+    for name, df in (("binance_book_live", book), ("binance_ticker_live", tick)):
+        path = tmp_path / "raw" / name / "date=2026-12-01/05.parquet"
+        path.parent.mkdir(parents=True)
+        df.with_columns(pl.col("received_at", "ts").dt.replace_time_zone("UTC")).write_parquet(path)
+    assert coinbase.build_day(tmp_path / "raw", tmp_path / "q", "binance", DAY) >= len(ticks)
+    d = pl.read_parquet(tmp_path / "q/binance/date=2026-12-01/05.parquet")
+    assert d["recv"].is_sorted()
+    first, last = d.row(100, named=True), d.row(-1, named=True)
+    assert (last["bid"], last["ask"]) == (50_000.0, 50_000.01)
+    # Within 1 bp ($5) of the mid: the best bid and, until it goes, the level $2 below it. The $100 levels are never near.
+    assert first["bid1"] - first["bid_size"] in (3.0, 2.0, 4.0, 1.0, 5.0) and first["bid1"] >= 5.0
+    assert last["bid1"] <= 4.0 and last["bid5"] == last["bid1"] and last["ask1"] == 1.0
+    q = Quotes.load(tmp_path / "q", "binance", OPEN)
+    assert q.mid.size == d.height and abs(q.mid[-1] - 50_000.005) < 1e-6

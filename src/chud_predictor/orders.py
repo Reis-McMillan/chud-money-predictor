@@ -9,6 +9,12 @@ Fills follow the pessimistic queue: cancels come from behind us, so we move up o
 The model predicts the share of the order filled within each of `FILL_MS`, and the value of a fill as a
 curve over time: the mid `MARKS_S` seconds after it less the price paid, and last what selling it into the
 book `HOLD_S` later would bring after the taker fee, the worst case of a strategy that holds no longer.
+
+Sized labels (`max_size`) add what scaling needs. Every order has a size of its own, up to `MAX_SIZE` contracts, and
+may stand behind a `stack` of our own contracts at better prices. A fill that comes in pieces is valued piece by
+piece, and the sale walks down the bids, behind the stack, rather than taking the best bid for all of it
+(`rust/src/orders.rs`). A sized model reads size and stack as order features, and `write_plans` uses it to pick a
+size for the best price and each of the prices behind it, for `Window.simulate_ladder`.
 """
 
 from __future__ import annotations
@@ -59,11 +65,20 @@ SIDES = (0, 1) * 4
 M = len(SIDES)
 OFFSETS = (1, 2, 3)           # ticks behind the best price at which forecasts are written
 ORDER_FEATURES = 12
+#: Largest order a sized label set holds, in contracts; sizes are drawn log-uniformly from 1.
+MAX_SIZE = 500
+SIZED_FEATURES = ORDER_FEATURES + 4
+#: Sizes `write_plans` chooses among at each price, and the caps on them it writes a plan for.
+SIZES = (10, 25, 50, 100, 250, 500)
+#: Position sizes for which `write_plans` writes what an exit order is worth.
+EXIT_SIZES = (10, 100, 500)
+LEVELS = 1 + len(OFFSETS)
+SIZE_BUCKETS = ((0, 10), (10, 50), (50, 150), (150, MAX_SIZE))
 
 
 # -- labels ------------------------------------------------------------------------------------------
 
-def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
+def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S, max_size: int = 0) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
     out = {}
     for w in load_hour(raw, hour):
         if w.problem:
@@ -83,10 +98,23 @@ def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hol
         best = np.where(side == 0, e["bid"][ok][:, None], 1000 - e["ask"][ok][:, None])
         price = best - offset * tk
         real = price > 0
-        r = w.order_labels(np.repeat(ok, M), side.ravel(), share.ravel(), delay.ravel(), np.array(FILL_MS) * 1000, price=np.where(real, price, 0).ravel(), queue=QUEUE)
+        args = (np.repeat(ok, M), side.ravel(), share.ravel(), delay.ravel(), np.array(FILL_MS) * 1000)
+        if not max_size:
+            r = w.order_labels(*args, price=np.where(real, price, 0).ravel(), queue=QUEUE)
+            out[w.ticker] = {
+                "row": ok, "share": share, "offset": offset, "delay": delay[:, 0].astype(np.int32), "ok": (r["status"] == 0).reshape(n, M) & real,
+                "fill": (r["filled"].reshape(n, M, -1) / 1000).astype(np.float32), "mark": marks(w, e, r["first"], side.ravel(), price.ravel(), marks_s, hold_s).reshape(n, M, -1),
+            }
+            continue
+        size = np.exp(rng.uniform(0, np.log(max_size), (n, M))).round()
+        # Behind the best price, half the orders stand behind contracts of ours at the better prices.
+        stack = np.where((offset == 0) | (rng.random((n, M)) < 0.5), 0.0, np.exp(rng.uniform(0, np.log(len(OFFSETS) * max_size), (n, M))).round())
+        r = w.order_labels(*args, price=np.where(real, price, 0).ravel(), queue=QUEUE, size=size.ravel(), stack=stack.ravel(),
+                           marks_us=np.round(np.array(marks_s) * US), sale_us=round(hold_s * US) + OUT_DELAY_US, clip=CLIP)
         out[w.ticker] = {
             "row": ok, "share": share, "offset": offset, "delay": delay[:, 0].astype(np.int32), "ok": (r["status"] == 0).reshape(n, M) & real,
-            "fill": (r["filled"].reshape(n, M, -1) / 1000).astype(np.float32), "mark": marks(w, e, r["first"], side.ravel(), price.ravel(), marks_s, hold_s).reshape(n, M, -1),
+            "fill": (r["filled"].reshape(n, M, -1) / (100 * size[..., None])).astype(np.float32), "mark": r["value"].reshape(n, M, -1),
+            "size": size.astype(np.int16), "stack": stack.astype(np.int16),
         }
     return out
 
@@ -114,13 +142,15 @@ def marks(w, e: dict[str, np.ndarray], first: np.ndarray, side: np.ndarray, pric
     return out
 
 
-def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, jobs: int = 12, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> int:
-    """Label one day. `row` counts from the day's first cached event. Returns how many markets have labels."""
+def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, jobs: int = 12, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S,
+              max_size: int = 0) -> int:
+    """Label one day. `row` counts from the day's first cached event. Returns how many markets have labels.
+    `max_size` > 0 writes sized labels: orders of 1 to `max_size` contracts, with `size` and `stack`."""
     path = out / f"date={day}.npz"
     if path.exists():
         return len(np.load(path)["markets"])
     with ProcessPoolExecutor(jobs, mp_context=get_context("spawn")) as ex:
-        got = {k: v for part in ex.map(partial(_hour, raw, every=every, marks_s=marks_s, hold_s=hold_s), iter_hours(raw, day, day)) for k, v in part.items()}
+        got = {k: v for part in ex.map(partial(_hour, raw, every=every, marks_s=marks_s, hold_s=hold_s, max_size=max_size), iter_hours(raw, day, day)) for k, v in part.items()}
     meta = json.loads((events / f"date={day}" / "meta.json").read_text())
     at, parts, names = 0, [], []
     for w in meta["windows"]:
@@ -153,7 +183,7 @@ class Orders:
             got = tuple(z["marks"].tolist()) if "marks" in z else MARKS       # files from before `marks` was saved
             if got != tuple(names):
                 raise ValueError(f"{path} has marks {got}, not {tuple(names)}")
-            for k in ("row", "share", "offset", "delay", "ok", "fill", "mark"):
+            for k in ("row", "share", "offset", "delay", "ok", "fill", "mark", *(k for k in ("size", "stack") if k in z)):
                 v = z[k] + starts[str(d)] if k == "row" else z[k]
                 # Compact, so months of labels fit next to the events: see `batch` for the way back.
                 v = np.round(v * 255).astype(np.uint8) if k == "fill" else v.astype(np.float16) if k in ("share", "mark") else v
@@ -165,29 +195,37 @@ class Orders:
         keep = ~first[c["row"]]
         self.c = {k: v[keep] for k, v in c.items()}
         self.n = int(self.c["row"].numel())
+        self.sized = "size" in self.c
 
 
 # -- model -------------------------------------------------------------------------------------------
 
-def order_features(store: Store, row: Tensor, side: Tensor, share: Tensor, offset: Tensor, delay_ms: Tensor) -> Tensor:
-    """(B, M, ORDER_FEATURES) for M orders per row; `side`, `share`, `offset` (B, M), `delay_ms` (B,)."""
+def order_features(store: Store, row: Tensor, side: Tensor, share: Tensor, offset: Tensor, delay_ms: Tensor, size: Tensor | None = None, stack: Tensor | None = None) -> Tensor:
+    """(B, M, ORDER_FEATURES) for M orders per row; `side`, `share`, `offset` (B, M), `delay_ms` (B,). With `size` and `stack`
+    (B, M, contracts), four more (`SIZED_FEATURES`): the size, its share of the level it joins, the order and the stack against
+    the three best bids they would be sold into, and the stack."""
     c = store.cols
     bid, ask = c["bid"][row].float(), c["ask"][row].float()
     tk = tick((bid + ask) / 2)
     best = torch.where(side == 0, bid[:, None], 1000 - ask[:, None])
     price = best - offset * tk[:, None]
     lp, ls = store.levels(row)                                                 # (B, 2, depth)
-    size = torch.expm1(ls)                                                     # contracts
+    depth = torch.expm1(ls)                                                    # contracts
     pick = side[..., None].expand(-1, -1, lp.shape[-1])
-    own = (size.gather(1, pick) * (lp.gather(1, pick) == price[..., None])).sum(-1)      # at our price, 0 if empty
-    front, other = size[:, :, 0].gather(1, side), size[:, :, 0].gather(1, 1 - side)
+    mine = depth.gather(1, pick)                                                # our side's levels, (B, M, depth)
+    own = (mine * (lp.gather(1, pick) == price[..., None])).sum(-1)            # at our price, 0 if empty
+    front, other = depth[:, :, 0].gather(1, side), depth[:, :, 0].gather(1, 1 - side)
     new = (share < 0).float()
     sh = torch.where(share < 0, 1.0, share)
     wide = ((ask - bid) / tk)[:, None].expand_as(sh)
-    return torch.stack([
+    f = [
         side.float(), new, sh, torch.log1p(sh * own) / 5, torch.log1p(own) / 5, torch.log1p(other) / 5, front / (front + other + 1e-6), offset.float(),
         (delay_ms[:, None] / 100).expand_as(sh), torch.log1p(wide), (tk == 1).float()[:, None].expand_as(sh), price / 1000,
-    ], -1)
+    ]
+    if size is not None:
+        n, behind = size.float(), torch.zeros_like(sh) if stack is None else stack.float()
+        f += [torch.log1p(n) / 5, n / (n + own + 1e-6), (n + behind) / (n + behind + mine[..., :3].sum(-1) + 1e-6), torch.log1p(behind) / 5]
+    return torch.stack(f, -1)
 
 
 class DitEncoder(nn.Module):
@@ -272,11 +310,11 @@ def encoder(arch: str, cfg: ModelConfig, trunk: QuantileDiT | None = None, width
 class OrderModel(nn.Module):
     """An encoder of the book, read once per event, and a small head evaluated per order."""
 
-    def __init__(self, enc: nn.Module, cfg: ModelConfig, width: int = 384, n_marks: int = len(MARKS)):
+    def __init__(self, enc: nn.Module, cfg: ModelConfig, width: int = 384, n_marks: int = len(MARKS), n_features: int = ORDER_FEATURES):
         super().__init__()
-        self.enc, self.cfg, self.n_marks = enc, cfg, n_marks
+        self.enc, self.cfg, self.n_marks, self.n_features = enc, cfg, n_marks, n_features
         self.pool = nn.Linear(enc.dim, width)
-        self.order = nn.Linear(ORDER_FEATURES, width)
+        self.order = nn.Linear(n_features, width)
         self.mlp = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU())
         self.out = nn.Linear(width, len(FILL_MS) + n_marks)
         nn.init.zeros_(self.out.weight)
@@ -284,8 +322,19 @@ class OrderModel(nn.Module):
 
     def forward(self, events: Tensor, glob: Tensor, orders: Tensor) -> tuple[Tensor, Tensor]:
         """-> logit of the share filled (B, M, len(FILL_MS)) and value of a fill in cents (B, M, len(MARKS))."""
+        return self.head(self.encode(events, glob), orders)
+
+    @property
+    def sized(self) -> bool:
+        return self.n_features == SIZED_FEATURES
+
+    def encode(self, events: Tensor, glob: Tensor) -> Tensor:
+        """The book, once per event: (B, 1, width)."""
+        return self.pool(self.enc(events, glob))[:, None]
+
+    def head(self, z: Tensor, orders: Tensor) -> tuple[Tensor, Tensor]:
+        """`forward` for any number of orders of events already encoded."""
         o = self.order(orders)
-        z = self.pool(self.enc(events, glob))[:, None]
         x = self.mlp(z * (1 + o) + o)
         return self.out(x).float().split([len(FILL_MS), self.n_marks], -1)
 
@@ -336,33 +385,37 @@ class OrderConfig:
     decay_steps: int | None = None
     #: the batch goes through in this many parts, its gradients summed, for models too big for it in one
     accum: int = 1
+    #: train on sized labels (`build_day(max_size=...)`): size and stack become order features
+    sized: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
         return mark_names(tuple(self.marks_s), self.hold_s)
 
 
-def batch(store: Store, o: Orders, k: Tensor, cfg) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:  # noqa: ANN001
+def batch(store: Store, o: Orders, k: Tensor, cfg, with_size: bool = False) -> tuple[Tensor, ...]:  # noqa: ANN001
+    """Inputs, order features, fill shares, marks and `ok`; with `with_size` also the orders' sizes in contracts."""
     c = {n: v[k].to(store.device) for n, v in o.c.items()}
     row = c["row"]
     side = torch.tensor(SIDES, device=row.device).expand(row.numel(), -1)
     x, g = store.inputs(row, cfg)
-    f = order_features(store, row, side, c["share"].float(), c["offset"].float(), c["delay"].float() / 1000)
-    return x, g, f, c["fill"].float() / 255, c["mark"].float(), c["ok"]
+    f = order_features(store, row, side, c["share"].float(), c["offset"].float(), c["delay"].float() / 1000, *((c["size"], c["stack"]) if o.sized else ()))
+    out = (x, g, f, c["fill"].float() / 255, c["mark"].float(), c["ok"])
+    return (*out, c["size"].float() if o.sized else torch.full_like(c["mark"][..., 0], 10.0, dtype=torch.float32)) if with_size else out
 
 
 @torch.no_grad()
 def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192, names: tuple[str, ...] = MARKS) -> dict:  # noqa: ANN001
-    ls, vs, fs, ms, oks = [], [], [], [], []
+    ls, vs, fs, ms, oks, ns = [], [], [], [], [], []
     for part in k.split(size):
         if part.numel() < size:
             break                                                    # one compiled shape
-        x, g, f, fill, mark, ok = batch(store, o, part, cfg)
+        x, g, f, fill, mark, ok, n = batch(store, o, part, cfg, with_size=True)
         with torch.autocast("cuda", torch.bfloat16):
             a, b = net(x, g, f)
-        for lst, t in zip((ls, vs, fs, ms, oks), (a, b, fill, mark, ok), strict=True):
+        for lst, t in zip((ls, vs, fs, ms, oks, ns), (a, b, fill, mark, ok, n), strict=True):
             lst.append(t)
-    logit, value, fill, mark, ok = map(torch.cat, (ls, vs, fs, ms, oks))
+    logit, value, fill, mark, ok, n = map(torch.cat, (ls, vs, fs, ms, oks, ns))
     w = ok.float()
     out: dict = {"fill": {}, "value": {}}
     for h, ms_ in enumerate(FILL_MS):
@@ -383,7 +436,16 @@ def evaluate(net, store: Store, o: Orders, k: Tensor, cfg, size: int = 8192, nam
         # once their chance of a fill within 10 s is counted.
         p = logit[..., -1].sigmoid().double() * v
         sel = [0, 1, 4, 5]
-        row["gain"] = round(float((wf * y * (p > 0))[:, sel].sum() / w[:, sel].sum()), 5)
+        # Sized: per ten contracts sent, so that the large orders, where the money is, count for their size.
+        c = n.double() / 10 if o.sized else torch.ones_like(wf)
+        row["gain"] = round(float((c * wf * y * (p > 0))[:, sel].sum() / (c * w)[:, sel].sum()), 5)
+        if o.sized:
+            # By order size, orders sent now: share filled, cents per filled contract over all and over those valued above 0.
+            for lo, hi in SIZE_BUCKETS:
+                m = ((n > lo) & (n <= hi))[:, sel]
+                bw, by, keep = wf[:, sel] * m, y[:, sel], (p > 0)[:, sel]
+                row[f"size<={hi}"] = [round(float(bw.sum() / (w[:, sel] * m).sum().clamp_min(1)), 4), round(float((by * bw).sum() / bw.sum().clamp_min(1e-9)), 3),
+                                      round(float((by * bw * keep).sum() / (bw * keep).sum().clamp_min(1e-9)), 3)]
         out["value"][name] = row
     out["gain"] = out["value"][names[-1]]["gain"]          # the sale at the holding limit
     return out
@@ -398,12 +460,14 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
     base_cfg = load(Path(cfg.trunk)).cfg
     torch.manual_seed(cfg.seed)
     model, ema = (OrderModel(encoder(cfg.arch, base_cfg, load(Path(cfg.trunk)) if cfg.arch == "dit" else None, cfg.width, cfg.layers, cfg.heads), base_cfg,
-                             width=cfg.head_width, n_marks=len(cfg.names)).cuda() for _ in range(2))
+                             width=cfg.head_width, n_marks=len(cfg.names), n_features=SIZED_FEATURES if cfg.sized else ORDER_FEATURES).cuda() for _ in range(2))
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
     mc = model.cfg
     st, sv = (Store(events, ds, extras=mc.extras) for ds in (days, vdays))
     tr, va = Orders(st, orders, days, mc.context, cfg.names), Orders(sv, orders, vdays, mc.context, cfg.names)
+    if tr.sized != cfg.sized or va.sized != cfg.sized:
+        raise ValueError(f"{orders} holds {'sized' if tr.sized else 'plain'} labels, but the config says sized = {cfg.sized}")
     log.info("train %s rows over %d days, val %s rows over %d days", f"{tr.n:,}", len(tr.days), f"{va.n:,}", len(va.days))
     kv = torch.randperm(va.n)[: cfg.val_rows].sort().values
     # Spread of each mark over filled orders, in cents, so that each counts about equally in the loss.
@@ -461,7 +525,8 @@ def load_orders(path: Path, device: str = "cuda") -> OrderModel:
     mc = ModelConfig(**d["trunk_config"])
     c = d["config"]
     m = OrderModel(encoder(c.get("arch", "dit"), mc, None, c.get("width", 256), c.get("layers", 4), c.get("heads", 8)), mc,
-                   width=c.get("head_width", 384), n_marks=len(c.get("marks_s", MARKS_S)) + 1).to(device)
+                   width=c.get("head_width", 384), n_marks=len(c.get("marks_s", MARKS_S)) + 1,
+                   n_features=SIZED_FEATURES if c.get("sized") else ORDER_FEATURES).to(device)
     m.load_state_dict(d["model"])
     return m.eval()
 
@@ -495,5 +560,68 @@ def write_values(model: OrderModel, store: Store, out: Path, round_trip_ms: tupl
         for i, p in enumerate(paths):
             p.parent.mkdir(parents=True, exist_ok=True)
             np.savez(p, fill=fill[i], value=value[i])
+        n += 1
+    return n
+
+
+@torch.no_grad()
+def write_plans(model: OrderModel, store: Store, out: Path, round_trip_ms: float = 60, fill: int = 2, mark: int = -1, exit_mark: int = 0,
+                caps: tuple[int, ...] = SIZES, sizes: tuple[int, ...] = SIZES, size: int = 8192) -> int:
+    """What a sized model would rest after every event, per market: `<out>/<round trip>/<ticker>.npz`.
+
+    `size` (events, 2, len(caps), LEVELS), contracts: for each cap on a single order, the size to rest at the best price and at
+    each of `OFFSETS` behind it, 0 for none. The prices are taken in that order. At each, the size (of `sizes`, up to the cap)
+    with the most expected profit is kept if that is positive: the share filled within `FILL_MS[fill]`, times the size, times
+    the value at mark `mark`, with what was chosen at the better prices as the order's stack. `gain` is that profit in cents.
+    `exit_fill` and `exit_value` (events, 2, len(EXIT_SIZES), LEVELS): chance of a fill and its value in cents at mark
+    `exit_mark`, for an order of each of `EXIT_SIZES` sent now at those prices, for `strategy.exit_prices`.
+    Events before the first full context have no orders and NaN exits."""
+    if not model.sized:
+        raise ValueError("plans need a model trained on sized labels")
+    dev, n = store.device, 0
+    enc, head = torch.compile(model.encode), torch.compile(model.head)
+    C, S, E = len(caps), len(sizes), len(EXIT_SIZES)  # noqa: N806
+    grid = torch.tensor(sizes, device=dev, dtype=torch.float)
+    side = torch.arange(2, device=dev).repeat_interleave(C * S)                                  # (2 C S,)
+    cand = grid.repeat(2 * C)
+    allowed = (grid[None] <= torch.tensor(caps, device=dev)[:, None]).repeat(2, 1).reshape(2, C, S)
+    xside = torch.arange(2, device=dev).repeat_interleave(E * LEVELS)
+    xsize = torch.tensor(EXIT_SIZES, device=dev, dtype=torch.float).repeat_interleave(LEVELS).repeat(2)
+    xoff = torch.arange(LEVELS, device=dev, dtype=torch.float).repeat(2 * E)
+    for w in store.windows:
+        path = out / f"{round_trip_ms:g}" / f"{w['ticker']}.npz"
+        if path.exists():
+            continue
+        first, done = w["start"] + model.cfg.context - 1, model.cfg.context - 1
+        plan, gain = np.zeros((w["n"], 2, C, LEVELS), np.int16), np.zeros((w["n"], 2, C, LEVELS), np.float16)
+        xf, xv = (np.full((w["n"], 2, E, LEVELS), np.nan, np.float16) for _ in range(2))
+        for k in torch.arange(first, max(first, w["stop"]), device=dev).split(size):
+            pad = torch.cat([k, k[-1:].expand(size - k.numel())])                              # one compiled shape
+            B = pad.numel()  # noqa: N806
+            delay, new = pad.new_full((B,), round_trip_ms, dtype=torch.float), torch.full((B, 1), -1.0, device=dev)
+            bid, ask = store.cols["bid"][pad].float(), store.cols["ask"][pad].float()
+            tk = tick((bid + ask) / 2)
+            best = torch.stack([bid, 1000 - ask], 1)                                           # (B, 2)
+            with torch.autocast("cuda", torch.bfloat16):
+                z = enc(*store.inputs(pad, model.cfg))
+                stack = torch.zeros(B, 2, C, device=dev)
+                for lv in range(LEVELS):
+                    f = order_features(store, pad, side.expand(B, -1), new.expand(B, side.numel()), torch.full((B, side.numel()), float(lv), device=dev), delay,
+                                       cand.expand(B, -1), stack.repeat_interleave(S, 2).reshape(B, -1))
+                    a, b = head(z, f)
+                    profit = (a[..., fill].sigmoid() * cand * b[..., mark]).view(B, 2, C, S)
+                    real = (best - lv * tk[:, None] > 0)[:, :, None, None]
+                    top, at = profit.masked_fill(~(allowed & real), -torch.inf).max(-1)
+                    chosen = torch.where(top > 0, grid[at], 0.0)
+                    stack = stack + chosen
+                    plan[done: done + k.numel(), :, :, lv] = chosen[: k.numel()].cpu().numpy()
+                    gain[done: done + k.numel(), :, :, lv] = top.clamp_min(0)[: k.numel()].float().cpu().numpy()
+                f = order_features(store, pad, xside.expand(B, -1), new.expand(B, xside.numel()), xoff.expand(B, -1), delay, xsize.expand(B, -1))
+                a, b = head(z, f)
+            for dst, v in ((xf, a[..., fill].sigmoid()), (xv, b[..., exit_mark])):
+                dst[done: done + k.numel()] = v[: k.numel()].view(k.numel(), 2, E, LEVELS).half().cpu().numpy()
+            done += k.numel()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, size=plan, gain=gain, exit_fill=xf, exit_value=xv, caps=np.array(caps), exit_sizes=np.array(EXIT_SIZES))
         n += 1
     return n

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .api import ChudApi, TableSpec
+from .api import ApiError, ChudApi, TableSpec
 
 log = logging.getLogger(__name__)
 HOUR = timedelta(hours=1)
@@ -66,8 +66,12 @@ def fetch_hour(api: ChudApi, spec: TableSpec, hour: datetime, raw: Path) -> int 
 
 
 def fill_from_api(api: ChudApi, raw: Path, spec: TableSpec, start: date | None = None, end: date | None = None, jobs: int = 4) -> dict[str, int]:
-    b = api.bounds(spec)
     out = {"fetched": 0, "empty": 0, "failed": 0, "rows": 0}
+    try:
+        b = api.bounds(spec)
+    except ApiError as e:                                    # a backend older than the table, or a market without its product
+        log.warning("[%s] skipped: %s", spec.name, e)
+        return out
     if b.min_ts is None or b.max_ts is None:
         return out
     hours = missing_hours(raw, spec, b.min_ts, b.max_ts, start, end)

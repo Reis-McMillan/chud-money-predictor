@@ -1,9 +1,13 @@
-"""Best quotes and near depth of Coinbase spot and futures, as the recorder learned of them.
+"""Best quotes and near depth of Coinbase spot and futures and of Binance spot, as the recorder learned of them.
 
 Two feeds tell us the best bid and ask: the ticker, sent with every trade and quick to arrive, and the order
 book, batched about every 50 ms and slower. `build_day` replays the book and merges the two in order of
 arrival, dropping a message that is older news than one already seen. One row is one message; the result
 is cached as `<out>/<name>/date=YYYY-MM-DD/HH.parquet`, filed by arrival.
+
+Binance's ticker carries no exchange time, so its `ts` is its arrival, while its book, in 100 ms batches, has
+the exchange's: a book message is then always the older news and only supplies the depth. Its book is stored
+within about 0.5% of the mid, which covers both depth bands.
 """
 
 from __future__ import annotations
@@ -20,7 +24,8 @@ import numpy as np
 import polars as pl
 
 HOUR = timedelta(hours=1)
-PRODUCTS = {"spot": ("coinbase_ticker_live", "coinbase_book_live"), "perp": ("coinbase_perp_ticker_live", "coinbase_perp_book_live")}
+PRODUCTS = {"spot": ("coinbase_ticker_live", "coinbase_book_live"), "perp": ("coinbase_perp_ticker_live", "coinbase_perp_book_live"),
+            "binance": ("binance_ticker_live", "binance_book_live")}
 DEPTH = ("bid1", "ask1", "bid5", "ask5")          # size within 1 and 5 basis points of the mid
 
 

@@ -4,8 +4,16 @@
 //! a given share of the level ahead of it, or is sent on seeing the event. Either way only what happens
 //! after the decision takes effect counts, for the decision cannot change what came before: an order
 //! filled earlier is marked [`EARLY`]. The order is then left alone; fills are counted per horizon.
+//!
+//! Orders have sizes of their own, and a large one fills in pieces. With [`Marks`], every piece filled within
+//! the last horizon is also valued: at the mid some time after it, and by selling it into the bids of its side
+//! as they then stand, level by level, after the taker fee. The sale starts `stack` contracts into the book: the
+//! depth our own orders at better prices, filled by the same sweep, would be sold into first. An order's value is
+//! the mean over its pieces, weighted by their sizes.
 
-use crate::book::{Rows, Steps, Touch, ONE};
+use crate::book::{Book, Rows, Steps, Touch, ONE, YES};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use crate::queue::{self, CancelModel, Fifo, Resting, Trades};
 
 pub const OK: u8 = 0;
@@ -25,8 +33,65 @@ pub struct Ask<'a> {
     pub delay: &'a [i64],
     /// Ascending, from when the decision takes effect.
     pub horizons: &'a [i64],
-    pub size: i64,
+    /// Per order.
+    pub size: &'a [i64],
     pub cancels: CancelModel,
+    pub marks: Option<Marks<'a>>,
+}
+
+/// How fills are valued; prices are $0.001 per contract.
+pub struct Marks<'a> {
+    /// Times after a fill at which it is marked to the mid.
+    pub mid: &'a [i64],
+    /// Time after a fill at which it is sold into the book.
+    pub sale: i64,
+    /// Per order: our contracts at better prices, sold ahead of this one.
+    pub stack: &'a [i64],
+    /// From here on the payout stands in for the mid and for the sale.
+    pub close: i64,
+    pub yes_won: bool,
+    /// Bound on a value before the close; larger moves are outages.
+    pub clip: f64,
+}
+
+impl Marks<'_> {
+    fn columns(&self) -> usize {
+        self.mid.len() + 1
+    }
+
+    /// Value of `got` contracts of `side` bought at `price`, as of column `k` and the book at that time.
+    #[allow(clippy::too_many_arguments)]
+    fn value(&self, book: &Book, due: i64, k: usize, side: usize, price: i32, got: i64, stack: i64) -> f64 {
+        if due >= self.close {
+            return if (side == YES) == self.yes_won { (ONE - price) as f64 } else { -price as f64 };
+        }
+        let v = if k < self.mid.len() {
+            let mid = (book.best[YES] + ONE - book.best[1 - YES]) as f64 / 2.0;
+            if side == YES { mid - price as f64 } else { ONE as f64 - price as f64 - mid }
+        } else {
+            sale(book, side, got, stack) - price as f64
+        };
+        v.clamp(-self.clip, self.clip)
+    }
+}
+
+/// Mean proceeds per contract, after the taker fee of 7% of p(1 - p), of selling `got` into the bids of `side`
+/// once `skip` contracts of them are gone. What the book cannot take is worth nothing.
+pub fn sale(book: &Book, side: usize, got: i64, skip: i64) -> f64 {
+    let (mut skip, mut left, mut p, mut sum) = (skip, got, book.best[side], 0.0);
+    while left > 0 && p > 0 {
+        let here = book.size[side][p as usize];
+        let gone = here.min(skip);
+        skip -= gone;
+        let sold = (here - gone).min(left);
+        if sold > 0 {
+            let x = p as f64 / ONE as f64;
+            sum += sold as f64 * (p as f64 - 70.0 * x * (1.0 - x));
+            left -= sold;
+        }
+        p -= 1;
+    }
+    if got > 0 { sum / got as f64 } else { 0.0 }
 }
 
 #[derive(Default)]
@@ -36,6 +101,20 @@ pub struct Labels {
     pub first: Vec<i64>,
     /// `n * horizons` contracts filled.
     pub filled: Vec<i64>,
+    /// `n * (mid marks + 1)` with [`Marks`]: value per contract filled within the last horizon, 0 if none.
+    pub value: Vec<f32>,
+}
+
+/// A piece of a fill waiting to be valued: (due, order, column, contracts).
+type Piece = Reverse<(i64, usize, usize, i64)>;
+
+/// Values the pieces due before `until` against `book`, adding contracts × value to `sum`.
+fn settle(pending: &mut BinaryHeap<Piece>, until: i64, book: &Book, ask: &Ask, paid: &[i32], sum: &mut [f64]) {
+    let Some(m) = &ask.marks else { return };
+    while pending.peek().is_some_and(|p| p.0 .0 < until) {
+        let Reverse((due, i, k, got)) = pending.pop().unwrap();
+        sum[i * m.columns() + k] += got as f64 * m.value(book, due, k, ask.side[i] as usize, paid[i], got, m.stack[i]);
+    }
 }
 
 struct Live {
@@ -48,13 +127,19 @@ struct Live {
 
 pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
     let (n, h) = (ask.event.len(), ask.horizons.len());
-    if ask.side.len() != n || ask.price.len() != n || ask.share.len() != n || ask.delay.len() != n || h == 0 {
+    if ask.side.len() != n || ask.price.len() != n || ask.share.len() != n || ask.delay.len() != n || ask.size.len() != n || h == 0
+        || ask.marks.as_ref().is_some_and(|m| m.stack.len() != n)
+    {
         return Err("order columns differ in length".into());
     }
     if ask.event.windows(2).any(|w| w[0] > w[1]) || ask.side.iter().any(|&s| s > 1) || ask.price.iter().any(|p| !(0..ONE).contains(p)) {
         return Err("events must ascend, sides be 0 or 1 and prices below 1000".into());
     }
-    let mut out = Labels { status: vec![OK; n], first: vec![-1; n], filled: vec![0; n * h] };
+    let cols = ask.marks.as_ref().map_or(0, Marks::columns);
+    let mut out = Labels { status: vec![OK; n], first: vec![-1; n], filled: vec![0; n * h], value: vec![] };
+    let mut sum = vec![0f64; n * cols];
+    let mut paid = vec![0i32; n];
+    let mut pending: BinaryHeap<Piece> = BinaryHeap::new();
     let mut rng = if let CancelModel::Random(seed) = ask.cancels { seed } else { 0 };
     let mut steps = Steps::new(rows);
     let mut fifo = (ask.cancels == CancelModel::Matched).then(Fifo::new);
@@ -104,6 +189,11 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
                     for (k, _) in ask.horizons.iter().enumerate().filter(|(_, &x)| ts <= o.at + x) {
                         out.filled[o.i * h + k] += got;
                     }
+                    if let Some(m) = ask.marks.as_ref().filter(|_| ts <= o.at + ask.horizons[h - 1]) {
+                        for (k, after) in m.mid.iter().chain([&m.sale]).enumerate() {
+                            pending.push(Reverse((ts + after, o.i, k, got)));
+                        }
+                    }
                 }
                 o.q.left > 0
             });
@@ -130,6 +220,8 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
             }
         }
         credit.clear();
+        // A piece due before this step is valued against the book as it was until now.
+        settle(&mut pending, step.ts, &steps.book, ask, &paid, &mut sum);
         steps.apply(&step);
         let touch = steps.book.touch();
         if !steps.book.ready || touch == last {
@@ -144,7 +236,8 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
                 let share = ask.share[next];
                 let ahead = (share.max(0.0) as f64 * level as f64) as i64;
                 let seq = fifo.as_ref().map_or(0, |f| f.at(side, price, ahead));
-                let q = Resting { price, left: ask.size, ahead, seq };
+                paid[next] = price;
+                let q = Resting { price, left: ask.size[next], ahead, seq };
                 live.push(Live { i: next, side, at: step.ts + 1000 + ask.delay[next], q, joined: share >= 0.0 });
             } else {
                 out.status[next] = REJECTED;
@@ -156,6 +249,8 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
     if next < n {
         return Err(format!("order {next} is for event {}, but there are {event}", ask.event[next]));
     }
+    settle(&mut pending, i64::MAX, &steps.book, ask, &paid, &mut sum);
+    out.value = (0..n * cols).map(|j| (sum[j] / (out.filled[(j / cols) * h + h - 1].max(1)) as f64) as f32).collect();
     Ok(out)
 }
 
@@ -170,7 +265,7 @@ mod tests {
             size: &[100, 100, -60, -40, 5], snap: &[true, true, false, false, false], seq: &[0, 0, 1, 2, 3],
         };
         let trades = Trades { ts: &[30_500, 50_500], price: &[400, 400], size: &[60, 60], taker_yes: &[false, false] };
-        let ask = Ask { event: &[0], side: &[0], price: &[0], share: &[share], delay: &[delay], horizons: &[20_000, 100_000], size: 10, cancels: CancelModel::Pessimistic };
+        let ask = Ask { event: &[0], side: &[0], price: &[0], share: &[share], delay: &[delay], horizons: &[20_000, 100_000], size: &[10], cancels: CancelModel::Pessimistic, marks: None };
         let l = run(&rows, &trades, &ask).unwrap();
         (l.status[0], l.first[0], l.filled)
     }
@@ -190,5 +285,58 @@ mod tests {
         // Sent now, arrives at 11 ms behind 100: 120 trade, the last 20 past the queue.
         assert_eq!(labels(-1.0, 10_000), (OK, 50_500, vec![0, 10]));
         assert_eq!(labels(-1.0, 60_000), (OK, -1, vec![0, 0]));
+    }
+
+    /// Yes bids 100 @ 400 and 300 @ 390, no bid 100 @ 590. A taker sells 150 at 30.5 ms (100 of them ahead of us) and
+    /// 100 more at 40.5 ms; the bids are then 60 @ 400 (new) and 300 @ 390. Returns filled and (mid mark, sale) per contract.
+    fn valued(size: i64, stack: i64, sale_after: i64, close: i64) -> (Vec<i64>, Vec<f32>) {
+        let rows = Rows {
+            ts: &[0, 0, 0, 30_000, 40_000, 45_000, 200_000], side: &[0, 0, 1, 0, 0, 0, 1], price: &[400, 390, 590, 400, 400, 400, 590],
+            size: &[100, 300, 100, -100, -100, 60, 5], snap: &[true, true, true, false, false, false, false], seq: &[0, 0, 0, 1, 2, 3, 4],
+        };
+        let trades = Trades { ts: &[30_500, 40_500], price: &[400, 400], size: &[150, 100], taker_yes: &[false, false] };
+        let marks = Marks { mid: &[20_000], sale: sale_after, stack: &[stack], close, yes_won: true, clip: 500.0 };
+        let ask = Ask { event: &[0], side: &[0], price: &[0], share: &[-1.0], delay: &[10_000], horizons: &[100_000], size: &[size], cancels: CancelModel::Pessimistic, marks: Some(marks) };
+        let l = run(&rows, &trades, &ask).unwrap();
+        (l.filled, l.value)
+    }
+
+    fn fee(p: f64) -> f64 {
+        70.0 * p / 1000.0 * (1.0 - p / 1000.0)
+    }
+
+    #[test]
+    fn a_small_fill_is_sold_at_the_best_bid() {
+        // 50 of the 150 reach us at 30.5 ms. The mid 20 ms later is (400 + 410) / 2; the 60 at 400 take the sale.
+        let (filled, value) = valued(50, 0, 60_000, i64::MAX);
+        assert_eq!(filled, vec![50]);
+        assert!((value[0] - 5.0).abs() < 1e-4 && (value[1] as f64 + fee(400.0)).abs() < 1e-4, "{value:?}");
+    }
+
+    #[test]
+    fn a_large_fill_comes_in_pieces_and_walks_the_book() {
+        // 50 at 30.5 ms and 100 at 40.5 ms. Each piece is sold 60 ms after it: the first 50 at 400, the second
+        // 60 at 400 and 40 at 390.
+        let (filled, value) = valued(150, 0, 60_000, i64::MAX);
+        assert_eq!(filled, vec![150]);
+        let second = (60.0 * (400.0 - fee(400.0)) + 40.0 * (390.0 - fee(390.0))) / 100.0 - 400.0;
+        let want = (50.0 * -fee(400.0) + 100.0 * second) / 150.0;
+        assert!((value[1] as f64 - want).abs() < 1e-3, "{value:?} {want}");
+        assert!(value[1] < valued(50, 0, 60_000, i64::MAX).1[1]);
+    }
+
+    #[test]
+    fn our_orders_at_better_prices_are_sold_first() {
+        // 60 contracts of depth at 400 go to the stack, so all 50 sell at 390.
+        let (_, value) = valued(50, 60, 60_000, i64::MAX);
+        assert!((value[1] as f64 - (390.0 - fee(390.0) - 400.0)).abs() < 1e-4, "{value:?}");
+        // More than the book holds: what is left is worth nothing, up to the clip.
+        assert_eq!(valued(50, 400, 60_000, i64::MAX).1[1], -400.0);
+    }
+
+    #[test]
+    fn after_the_close_the_payout_stands_in() {
+        let (_, value) = valued(50, 0, 60_000, 80_000);
+        assert_eq!(value, vec![5.0, 600.0]);
     }
 }

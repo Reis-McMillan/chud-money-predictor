@@ -67,6 +67,8 @@ _CB_TRADES = (
     ("product", _T), ("maker_side", _T), ("kind", _T), ("source", _T), ("trade_id", _I), ("price", _F), ("size", _F), ("sequence_num", _I), ("sent_at", UTC_US), *_STAMPS)
 _CB_TICKER = (("product", _T), ("source", _T), *((c, _F) for c in (
     "price", "best_bid", "best_ask", "best_bid_qty", "best_ask_qty", "volume_24h", "low_24h", "high_24h", "low_52w", "high_52w", "pct_chg_24h")), ("sequence_num", _I), *_STAMPS)
+#: Binance's book ticker has no exchange time: `ts` is when the recorder received it.
+_BN_TICKER = (("product", _T), ("source", _T), *((c, _F) for c in ("best_bid", "best_ask", "best_bid_qty", "best_ask_qty")), ("update_id", _I), *_STAMPS)
 
 TABLES: dict[str, TableSpec] = {s.name: s for s in (
     TableSpec("brti", "index_values_live", "index-live", "index_id", "BRTI", (("index_id", _T), ("source", _T), ("value", _F), *_STAMPS)),
@@ -79,6 +81,10 @@ TABLES: dict[str, TableSpec] = {s.name: s for s in (
     TableSpec("perp-ticker", "coinbase_perp_ticker_live", "perp-ticker", "product", "BIP-20DEC30-CDE", _CB_TICKER),
     TableSpec("perp-book", "coinbase_perp_book_live", "perp-book", "product", "BIP-20DEC30-CDE", _CB_BOOK),
     TableSpec("perp-trades", "coinbase_perp_trades_live", "perp-trades", "product", "BIP-20DEC30-CDE", _CB_TRADES),
+    # Binance spot, public market data only. The book holds the levels within about 0.5% of the mid.
+    TableSpec("binance-ticker", "binance_ticker_live", "binance-ticker", "product", "BTCUSDT", _BN_TICKER),
+    TableSpec("binance-book", "binance_book_live", "binance-book", "product", "BTCUSDT", _CB_BOOK),
+    TableSpec("binance-trades", "binance_trades_live", "binance-trades", "product", "BTCUSDT", _CB_TRADES),
 )}
 #: What the Kalshi + BRTI version uses.
 DEFAULT_TABLES = ("brti", "ticker", "book")

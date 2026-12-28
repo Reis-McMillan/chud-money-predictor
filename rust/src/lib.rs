@@ -2,6 +2,7 @@
 
 pub mod book;
 pub mod events;
+pub mod ladder;
 pub mod orders;
 pub mod queue;
 pub mod sim;

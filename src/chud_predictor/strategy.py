@@ -14,6 +14,9 @@ limits. Policies:
   `threshold + hysteresis` to place one; `quotes` only rules out events without a forecast.
 - `ladder`: rest at whichever price, from the best to three ticks behind it, has the most chance of a fill
   times its value above `threshold` (`exit_prices`), or nowhere if none is above it.
+- `sized`: rest the sizes a sized model planned (`orders.write_plans`) at the best price and up to `levels - 1` prices
+  behind it, no order above `cap` contracts, dropping orders whose expected profit is below `threshold` cents. Several
+  orders a side, so it runs on `Window.simulate_ladder`.
 
 For `value` and `ladder`, `horizon` indexes `orders.MARKS` (when the fill is valued) and `fill` indexes
 `orders.FILL_MS` (how soon a fill must come to count).
@@ -53,6 +56,11 @@ class Policy:
     pull: tuple[float, float, float] | None = None
     #: names of the value outputs, for the label, when the model's horizons are not `orders.MARKS`
     marks: tuple[str, ...] | None = None
+    #: `sized`: largest single order in contracts (one of the plan's caps), and how many prices a side may rest at
+    cap: int = 10
+    levels: int = 1
+    #: `sized`: largest net position in contracts, in place of the scenario's
+    max_pos: float | None = None
 
     @property
     def label(self) -> str:
@@ -69,10 +77,14 @@ class Policy:
             bits.append(f"@{MARKS[self.horizon]} >{self.threshold:g}" + (f"+{self.hysteresis:g}" if self.hysteresis else ""))
             if self.kind == "ladder":
                 bits.append(f"fill<{FILL_MS[self.fill] / 1000:g}s")
+        elif self.kind == "sized":
+            bits.append(f"<={self.cap} x{self.levels}" + (f" >{self.threshold:g}c" if self.threshold else ""))
         elif self.kind != "always":
             bits.append(f"{self.threshold:g}")
         if self.exit:
             bits.append(f"exit {self.exit}" + (f"+{self.eager:g}" if self.eager else ""))
+            if self.exit == "peak" and self.kind == "sized":
+                bits.append("by size")
             if self.exit == "peak" and self.kind in ("value", "ladder"):
                 h = self.horizon if self.exit_horizon is None else self.exit_horizon
                 bits.append(f"@{MARKS[h]} fill<{FILL_MS[self.fill] / 1000:g}s")
@@ -135,6 +147,8 @@ def quotes(policy: Policy, e: dict[str, np.ndarray], forecast: np.ndarray | None
         return np.isfinite(forecast[:, :, -1])
     if policy.kind == "ladder":
         raise ValueError("ladder prices come from exit_prices")
+    if policy.kind == "sized":
+        raise ValueError("sized orders come from plan_sizes")
     raise ValueError(policy.kind)
 
 
@@ -163,6 +177,28 @@ def exit_prices(e: dict[str, np.ndarray], fill: np.ndarray, value: np.ndarray, e
             res.append(cur)
         out[:, s] = res
     return out
+
+
+def plan_sizes(policy: Policy, plan: dict[str, np.ndarray]) -> np.ndarray:
+    """(n_events, 2, policy.levels) contracts to rest at the best price and behind it, from `orders.write_plans`."""
+    caps = plan["caps"].tolist()
+    if policy.cap not in caps:
+        raise ValueError(f"the plan has caps {caps}, not {policy.cap}")
+    c = caps.index(policy.cap)
+    size = plan["size"][:, :, c, : policy.levels].astype(np.float32)
+    return np.where(plan["gain"][:, :, c, : policy.levels].astype(np.float32) >= policy.threshold, size, 0) if policy.threshold else size
+
+
+def plan_exits(policy: Policy, e: dict[str, np.ndarray], plan: dict[str, np.ndarray]) -> tuple[np.ndarray, tuple[float, ...]]:
+    """Exit prices (n_events, 2, buckets) for `Window.simulate_ladder` and the position sizes they are for."""
+    n = e["ts"].size
+    if policy.exit == "best":
+        return np.full((n, 2, 1), -1, np.int32), (float(policy.cap),)
+    if policy.exit == "peak":
+        sizes = tuple(float(x) for x in plan["exit_sizes"])
+        fill, value = plan["exit_fill"].astype(np.float32), plan["exit_value"].astype(np.float32) * 10          # cents -> $0.001
+        return np.stack([exit_prices(e, fill[:, :, b], value[:, :, b], policy.eager) for b in range(len(sizes))], 2), sizes
+    return np.zeros((n, 2, 1), np.int32), (float(policy.cap),)
 
 
 def pull(e: dict[str, np.ndarray], trades: dict[str, np.ndarray], quote: np.ndarray, share: float, window_ms: float, cool_ms: float) -> np.ndarray:
@@ -222,4 +258,11 @@ def score(w: Window, e: dict[str, np.ndarray], fills: dict) -> dict[str, float]:
     for s in MARKOUTS_S:
         j = np.searchsorted(e["ts"], fills["ts"] + s * US, side="right") - 1
         out[f"mark{s}"] = float((sign * (mid[j] - price)).sum()) - fees
+    # Dollars paid for what is held, at its highest: a yes and a no together pay a dollar, so pairs cost nothing.
+    o = np.argsort(fills["ts"], kind="stable")
+    paid, pairs = np.cumsum((fills["price"] * size / 1000)[o]), np.minimum(np.cumsum((size * yes)[o]), np.cumsum((size * ~yes)[o]))
+    out["capital"] = float((paid - pairs).max(initial=0.0))
+    if "level" in fills:
+        for k in range(4):
+            out[f"level{k}"] = float(size[fills["level"] == k].sum())
     return out

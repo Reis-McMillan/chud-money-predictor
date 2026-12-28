@@ -10,7 +10,7 @@ from chud_predictor.backtest import Scenario
 from chud_predictor.dataset import build_day
 from chud_predictor.model import ModelConfig
 from chud_predictor.store import Store
-from chud_predictor.strategy import Policy, exit_prices, quotes, score
+from chud_predictor.strategy import Policy, exit_prices, plan_sizes, quotes, score
 from chud_predictor.windows import load_hour
 
 CFG = ModelConfig(context=64, steps=8, stride=2, width=32, layers=2, heads=4)
@@ -199,3 +199,96 @@ def test_transformer_size_is_configurable():
     small, big = (orders.encoder("transformer", CFG, None, w, n, 4) for w, n in ((32, 1), (64, 2)))
     assert (small.dim, len(small.blocks), big.dim, len(big.blocks)) == (96, 1, 192, 2)
     assert sum(p.numel() for p in small.parameters()) < sum(p.numel() for p in big.parameters())
+
+
+# -- sized orders -------------------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def sized(world, tmp_path_factory):
+    p, w, store, _ = world
+    out = tmp_path_factory.mktemp("sized")
+    assert orders.build_day(p / "raw", p / "events", out, DAY, jobs=1, max_size=orders.MAX_SIZE) == 1
+    return orders.Orders(store, out, [DAY], CFG.context)
+
+
+def test_a_small_sized_label_is_the_plain_one(world):
+    """One piece, sold at a best bid that can take it: the piecewise, book-walking value is the old mark."""
+    _, w, _, _ = world
+    e = w.events(1)
+    ev = np.arange(300, 3000, 7)
+    side, share, delay = np.zeros(ev.size, np.uint8), np.full(ev.size, -1.0, np.float32), np.full(ev.size, 20_000)
+    kw = {"queue": "pessimistic", "size": 0.01}
+    r = w.order_labels(ev, side, share, delay, np.array(orders.FILL_MS) * 1000, **kw, stack=np.zeros(ev.size), marks_us=np.array(orders.MARKS_S) * 1_000_000,
+                       sale_us=orders.HOLD_S * 1_000_000 + orders.OUT_DELAY_US, clip=orders.CLIP)
+    old = orders.marks(w, e, r["first"], side, e["bid"][ev])
+    hit = r["filled"].reshape(ev.size, -1)[:, -1] > 0
+    assert hit.sum() > 20 and np.allclose(r["value"].reshape(ev.size, -1)[hit], old[hit], atol=1e-3)
+    assert (r["value"].reshape(ev.size, -1)[~hit] == 0).all()
+    # A large order fills less of itself and, sold into the same bids, is worth less per contract.
+    big = w.order_labels(ev, side, share, delay, np.array(orders.FILL_MS) * 1000, queue="pessimistic", size=400.0, stack=np.zeros(ev.size),
+                         marks_us=np.array(orders.MARKS_S) * 1_000_000, sale_us=orders.HOLD_S * 1_000_000 + orders.OUT_DELAY_US, clip=orders.CLIP)
+    both = hit & (big["filled"].reshape(ev.size, -1)[:, -1] > 0)
+    assert (big["filled"].reshape(ev.size, -1)[:, -1] / 40_000 <= r["filled"].reshape(ev.size, -1)[:, -1] + 1e-9).all()
+    assert big["value"].reshape(ev.size, -1)[both, -1].mean() < r["value"].reshape(ev.size, -1)[both, -1].mean()
+    behind = w.order_labels(ev, side, share, delay, np.array(orders.FILL_MS) * 1000, queue="pessimistic", size=400.0, stack=np.full(ev.size, 1500.0),
+                            marks_us=np.array(orders.MARKS_S) * 1_000_000, sale_us=orders.HOLD_S * 1_000_000 + orders.OUT_DELAY_US, clip=orders.CLIP)
+    assert (behind["value"].reshape(ev.size, -1)[both, -1] <= big["value"].reshape(ev.size, -1)[both, -1] + 1e-6).all()
+    assert np.array_equal(behind["filled"], big["filled"])
+
+
+def test_sized_labels_carry_sizes_and_stacks(sized):
+    c = sized.c
+    assert sized.sized and c["size"].min() >= 1 and c["size"].max() <= orders.MAX_SIZE and c["size"].float().median() < 60
+    assert (c["stack"][:, :4] == 0).all() and c["stack"][:, 4:].max() > orders.MAX_SIZE and (c["stack"][:, 4:] == 0).float().mean() > 0.3
+    fill = c["fill"].float() / 255
+    small, large = c["size"] <= 10, c["size"] >= 200
+    assert fill[..., -1][small & c["ok"]].mean() > fill[..., -1][large & c["ok"]].mean()
+
+
+def test_a_sized_model_plans_and_the_plan_replays(world, sized, tmp_path):
+    p, w, store, _ = world
+    torch.manual_seed(0)
+    m = orders.OrderModel(orders.encoder("mlp", CFG), CFG, width=32, n_features=orders.SIZED_FEATURES)
+    x, g, f, fill, mark, ok, n = orders.batch(store, sized, torch.arange(256), CFG, with_size=True)
+    assert f.shape == (256, 8, orders.SIZED_FEATURES) and torch.isfinite(f).all() and torch.equal(n, sized.c["size"][:256].float())
+    a, b = m(x, g, f)
+    assert all(torch.equal(u, v) for u, v in zip((a, b), m.head(m.encode(x, g), f), strict=True))
+    ev = orders.evaluate(m, store, sized, torch.arange(512), CFG, size=256)
+    assert "size<=10" in ev["value"][orders.MARKS[-1]] and np.isfinite(ev["gain"])
+    with pytest.raises(ValueError, match="sized"):
+        orders.write_plans(orders.OrderModel(orders.encoder("mlp", CFG), CFG, width=32), store, tmp_path)
+    # An untrained head values nothing, so make it like everything: a bias on the value outputs.
+    with torch.no_grad():
+        m.out.bias[len(orders.FILL_MS):] = 1.0
+    assert orders.write_plans(m.eval(), store, tmp_path, 60, size=512) == 1 and orders.write_plans(m, store, tmp_path, 60, size=512) == 0
+    z = np.load(tmp_path / "60" / f"{TICKER}.npz")
+    nev, caps = w.events(1)["ts"].size, list(orders.SIZES)
+    assert z["size"].shape == (nev, 2, len(caps), orders.LEVELS) and z["exit_fill"].shape == (nev, 2, len(orders.EXIT_SIZES), orders.LEVELS)
+    live = z["size"][CFG.context - 1:]
+    assert (z["size"][: CFG.context - 1] == 0).all() and np.isnan(z["exit_value"][: CFG.context - 1]).all() and np.isfinite(z["exit_value"][CFG.context - 1:]).all()
+    # Every value is positive, so every price gets the largest size its cap allows.
+    assert all((live[:, :, c] == cap).mean() > 0.95 for c, cap in enumerate(caps))
+    assert (z["gain"][CFG.context - 1:] > 0).mean() > 0.95
+
+    plan = {k: z[k] for k in z.files}
+    one, four = Policy("sized", cap=10, levels=1, exit="best"), Policy("sized", cap=100, levels=4, exit="peak", max_pos=1000)
+    assert plan_sizes(one, plan).shape == (nev, 2, 1) and plan_sizes(four, plan).max() == 100
+    assert (plan_sizes(Policy("sized", 1e9, cap=10), plan) == 0).all()
+    pols = [one, four, Policy("sized", cap=100, levels=4, exit="best", max_pos=1000), Policy("sized", 1e9, cap=10), Policy("always")]
+    df = backtest.run(p / "raw", DAY, DAY, pols, [Scenario(30, 30, max_hold_s=5)], jobs=1, values=tmp_path)
+    got = {r["policy"]: r for r in df.to_dicts()}
+    assert df.height == len(pols) and got[pols[3].label]["orders"] == 0
+    assert got[four.label]["contracts"] > got[one.label]["contracts"] > 0 and got[four.label]["capital"] > got[one.label]["capital"] > 0
+    assert got[four.label]["level1"] + got[four.label]["level2"] + got[four.label]["level3"] > 0 and got[one.label]["level1"] == 0
+    assert backtest.summarise(df).height == len(pols)
+
+
+def test_one_level_of_the_ladder_is_the_single_order_replay(world):
+    _, w, _, _ = world
+    n = w.events(1)["ts"].size
+    always = np.ones((n, 2), bool)
+    for queue in ("pessimistic", "matched"):
+        a = w.simulate(always, data_delay_ms=10, order_delay_ms=10, size=10, max_pos=10_000, queue=queue)
+        b = w.simulate_ladder(np.full((n, 2, 1), 10.0), data_delay_ms=10, order_delay_ms=10, max_pos=10_000, queue=queue, topup=2.0)
+        assert a["size"].size > 50 and all(np.array_equal(a[k], b[k]) for k in ("ts", "side", "price", "size", "placed"))
+        assert (b["level"] == 0).all() and (b["order"] == 1000).all()

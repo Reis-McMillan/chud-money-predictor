@@ -245,6 +245,45 @@ Files are in `data/notes/trade_impact/FINDINGS.md`.
 - **Not modelled:** other traders reacting to our size, and the model was trained on 10-lots. Above about 25 contracts treat these as optimistic.
 - **Proposed next step:** size-aware labels (10, 25, 50).
 
+### 7.1 Size-aware model and several prices a side (`scripts/sweep_size.py`, Dec 26)
+
+**What changed.** Labels in `data/orders_sz5` give each order its own size (1–500 contracts, log-uniform) and a stack of our own
+contracts at better prices. Fills are valued piece by piece, and the sale 5 s later walks down the bids behind the stack
+instead of taking the best bid for all of it. The model (L, 3,000 steps of the 16k schedule, seeds 0 and 1, trained Sep 24–Nov 20)
+reads size and stack as order features. `write_plans` picks a size for the best price and for 1–3 ticks behind it, and
+`rust/src/ladder.rs` replays several orders a side. With one price it reproduces `sim.rs` fill for fill.
+
+**Result** (validation Nov 22–28, 30/30 ms, matched queue, peak exit, max position 10 × cap, mean of two seeds; $ per market):
+
+| Largest order | 10-lot model, one price | Sized model, one price | Sized model, four prices |
+|---|---|---|---|
+| 10 | 0.55 | 0.40 | 0.77 |
+| 25 | 1.28 | 1.00 | 1.67 |
+| 50 | 2.33 | 1.75 | 2.69 |
+| 100 | 3.92 | 2.64 | 4.20 |
+| 250 | 6.97 | 4.54 | 7.35 |
+| 500 | 9.73 | 6.61 | 10.90 |
+
+- **Knowing its size did not help.** At one price the sized model is below the 10-lot model at every cap.
+- **More prices help most when small.** Four prices against one, same model: +90% at 10, +55% at 100, +65% at 500. Against the
+  10-lot model: +40% at 10, under +15% from 50 up. About a third of entry contracts fill behind the best price.
+- **The edge per contract falls with size.** 10-lot model: 0.33¢ at 10, 0.27¢ at 100, 0.18¢ at 500. Fifty times the size gives
+  about 18 times the profit.
+- **None of the large rows is distinguishable from zero.** Per-market 95% intervals for one seed: 10-lot at 10, +0.13 to +1.19;
+  at 100, −0.03 to +9.15; sized four prices at 500, −4.7 to +23.7. Per day at 500 × four prices: $1,030 ± $2,920 (s.d., 7 days).
+- **At 500 the sized model's settlement profit is mostly luck.** Its 10 s mark profit is $3.0 a market against $10.9 at
+  settlement, with about 15 contracts a market still held at the close. The 10-lot model's two measures agree ($8.2 and $9.7).
+- **Peak capital** is about the position limit times a dollar: $100 at cap 10, $1,000 at 100, $5,000 at 500.
+- **Exit at the best price loses at size**: negative from cap 100 (sized) or 250 (10-lot). The peak exit carries everything.
+- The pessimistic queue gives the same picture, a few percent lower.
+
+**Reading.** On this evidence the way to scale is the 10-lot model at 25–100 contracts, perhaps with orders behind the best
+price; size-aware training as built here does not add. The rows above 100 are upper bounds twice over: our orders do not
+move the recorded flow, and one week cannot separate them from zero.
+
+**A first run of this experiment was discarded**: it trained through Nov 28, which includes the validation week. Its outputs are
+in `data/sized/leaked/` and are not used. The script now refuses overlapping ranges.
+
 ## 8. Data and infrastructure notes
 
 - **Recorder outage:** the backend recorded almost nothing from 00:01 UTC Dec 6 to 22:48 UTC Dec 16. Offloading had stalled from Dec 2,
