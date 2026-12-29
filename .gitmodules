@@ -4,3 +4,6 @@
 [submodule "chud-money"]
 	path = chud-money
 	url = https://github.com/Reis-McMillan/chud-money
+[submodule "chud-money-engine"]
+	path = chud-money-engine
+	url = git@github.com:Reis-McMillan/chud-money-engine.git
