@@ -46,13 +46,27 @@ def _odds(dist: Tensor, vol: Tensor, left: Tensor, p: Tensor) -> tuple[Tensor, T
     return torch.asinh(z) / 2, (torch.logit(fair) - torch.logit(p)) / 3
 
 
+class _Host:
+    """A column held in main memory that hands out rows on the store's device."""
+
+    def __init__(self, n: int, like: Tensor, device: str):
+        self.v, self.device = torch.empty((n, *like.shape[1:]), dtype=like.dtype), device
+
+    def __setitem__(self, k: slice, v: Tensor) -> None:
+        self.v[k] = v
+
+    def __getitem__(self, i: Tensor) -> Tensor:
+        return self.v[i.cpu()].to(self.device)
+
+
 class Store:
     """Rows of consecutive markets, with `start`/`stop` row bounds and metadata per market.
 
     `extras` as in `ModelConfig`. To fit the GPU, level prices are held as bytes and so are the sizes behind
     the best price (within 3%); read both through `levels`."""
 
-    def __init__(self, root: Path, days: list[date], device: str = "cuda", extras: tuple[str, ...] = ()):
+    def __init__(self, root: Path, days: list[date], device: str = "cuda", extras: tuple[str, ...] = (), host: tuple[str, ...] = ()):
+        """`host` names columns to keep in main memory, for more days than the GPU holds; rows are copied over as read."""
         want = {"flow": ("flow", "flow_long"), "seen": ("index_seen", "vol"), "spot": ("spot", "live", "vol"), "perp": ("perp", "live")}
         more = {c for x in extras for c in want[x]}
         files = [c for c in COLUMNS if not (c == "index" and "seen" in extras)] + [c for c in EXTRAS if c in more]
@@ -66,7 +80,7 @@ class Store:
 
         def put(k: str, v: Tensor) -> None:
             if k not in self.cols:
-                self.cols[k] = torch.empty((self.n, *v.shape[1:]), dtype=v.dtype, device=device)
+                self.cols[k] = _Host(self.n, v, device) if k in host else torch.empty((self.n, *v.shape[1:]), dtype=v.dtype, device=device)
             self.cols[k][at: at + v.shape[0]] = v
 
         for p, meta in metas:

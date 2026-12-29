@@ -387,6 +387,8 @@ class OrderConfig:
     accum: int = 1
     #: train on sized labels (`build_day(max_size=...)`): size and stack become order features
     sized: bool = False
+    #: store columns kept in main memory instead of on the GPU, when the days no longer fit there
+    host: tuple[str, ...] = ()
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -464,7 +466,7 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
     ema.load_state_dict(model.state_dict())
     ema.requires_grad_(False)
     mc = model.cfg
-    st, sv = (Store(events, ds, extras=mc.extras) for ds in (days, vdays))
+    st, sv = (Store(events, ds, extras=mc.extras, host=tuple(cfg.host)) for ds in (days, vdays))
     tr, va = Orders(st, orders, days, mc.context, cfg.names), Orders(sv, orders, vdays, mc.context, cfg.names)
     if tr.sized != cfg.sized or va.sized != cfg.sized:
         raise ValueError(f"{orders} holds {'sized' if tr.sized else 'plain'} labels, but the config says sized = {cfg.sized}")
@@ -514,9 +516,11 @@ def train(events: Path, orders: Path, out: Path, cfg: OrderConfig) -> list[dict]
             hist.append({"step": step, **m})
             log.info("val %s", json.dumps(m))
             (out / "history.json").write_text(json.dumps(hist, indent=1))
+            ckpt = {"model": ema.state_dict(), "trunk_config": mc.as_dict(), "config": asdict(cfg), "step": step}
+            torch.save(ckpt, out / "last.pt")                      # for runs with no held-out days to choose by
             if m["gain"] > best:
                 best = m["gain"]
-                torch.save({"model": ema.state_dict(), "trunk_config": mc.as_dict(), "config": asdict(cfg), "step": step}, out / "best.pt")
+                torch.save(ckpt, out / "best.pt")
     return hist
 
 
