@@ -293,8 +293,8 @@ in `data/sized/leaked/` and are not used. The script now refuses overlapping ran
 - **Trades recording** (Kalshi `trade` and Coinbase `market_trades`) is live and exact against Kalshi's public records.
   - The first 21–50 s of each market is missed; the REST history has it.
   - Coinbase `market_trades` arrives about 84–105 ms late. The Exchange feed takes about 40 ms; use that for live trading.
-- **Latency:** the 30/30 ms delays are assumed; the real round trip has not been measured. A small live trial needs explicit approval, and
-  write-side scripts run from the Mac because of the Washington IP restriction.
+- **Latency:** the 30/30 ms delays are assumed; the real round trip has since been measured at a few milliseconds
+  (`docs/live-2026-12-29.md`, which lists every assumption here that is now measured). Write-side scripts ran from the Mac because of the Washington IP restriction.
 - **Disk:** a run's validation values are about 30 GB and a label set about 38 GB. The sweep deletes values after each backtest.
 
 ## 9. Open questions and proposed next steps
