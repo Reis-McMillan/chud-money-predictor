@@ -43,6 +43,8 @@ pub struct Params {
     pub until: i64,
     /// Longest a contract is held before it is sold at market; 0 for no limit.
     pub max_hold: i64,
+    /// Most entry orders sent in the market, as the live engine's stop; 0 for no limit. Exits are never refused.
+    pub max_orders: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +66,8 @@ pub struct Fill {
 pub struct Outcome {
     pub fills: Vec<Fill>,
     pub orders: u64,
+    /// Of `orders`, those that open or add to a position.
+    pub entries: u64,
     pub cancels: u64,
     pub rejects: u64,
     /// Order-microseconds spent resting, per side.
@@ -189,6 +193,12 @@ impl Sim<'_> {
             if other > 0 && price >= ONE - other {
                 self.out.rejects += 1;
                 continue;
+            }
+            if !exit {
+                if self.p.max_orders > 0 && self.out.entries >= self.p.max_orders {
+                    continue;
+                }
+                self.out.entries += 1;
             }
             self.out.orders += 1;
             let ahead = steps.book.size[s][price as usize];
@@ -445,7 +455,7 @@ mod tests {
     }
 
     fn params() -> Params {
-        Params { data_delay: 10 * MS, order_delay: 10 * MS, size: 10, exit_size: 1000, max_pos: 1000, cancels: CancelModel::Pessimistic, from: 0, until: i64::MAX, max_hold: 0 }
+        Params { data_delay: 10 * MS, order_delay: 10 * MS, size: 10, exit_size: 1000, max_pos: 1000, cancels: CancelModel::Pessimistic, from: 0, until: i64::MAX, max_hold: 0, max_orders: 0 }
     }
 
     #[test]

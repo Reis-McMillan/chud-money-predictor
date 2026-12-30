@@ -61,6 +61,13 @@ class Policy:
     levels: int = 1
     #: `sized`: largest net position in contracts, in place of the scenario's
     max_pos: float | None = None
+    #: `ladder`: expected gain ($0.001: chance of a fill times its value above `threshold`) needed to send an entry when
+    #: none rests; one that rests stays while its gain is above zero. Stops orders that live for milliseconds.
+    place: float = 0.0
+    #: `ladder`: entries only while the mid is inside these prices ($0.001); None for everywhere
+    band: tuple[float, float] | None = None
+    #: most entry orders a market, as the live engine's stop; 0 for no limit
+    max_orders: int = 0
 
     @property
     def label(self) -> str:
@@ -77,6 +84,12 @@ class Policy:
             bits.append(f"@{MARKS[self.horizon]} >{self.threshold:g}" + (f"+{self.hysteresis:g}" if self.hysteresis else ""))
             if self.kind == "ladder":
                 bits.append(f"fill<{FILL_MS[self.fill] / 1000:g}s")
+                if self.place:
+                    bits.append(f"place {self.place:g}")
+                if self.band:
+                    bits.append("in {:g}-{:g}".format(*self.band))
+            if self.max_orders:
+                bits.append(f"cap {self.max_orders}")
         elif self.kind == "sized":
             bits.append(f"<={self.cap} x{self.levels}" + (f" >{self.threshold:g}c" if self.threshold else ""))
         elif self.kind != "always":
@@ -152,15 +165,19 @@ def quotes(policy: Policy, e: dict[str, np.ndarray], forecast: np.ndarray | None
     raise ValueError(policy.kind)
 
 
-def exit_prices(e: dict[str, np.ndarray], fill: np.ndarray, value: np.ndarray, eager: float = 0.0, margin: float = 0.1) -> np.ndarray:
+def exit_prices(e: dict[str, np.ndarray], fill: np.ndarray, value: np.ndarray, eager: float = 0.0, margin: float = 0.1, place: float = 0.0,
+                band: tuple[float, float] | None = None) -> np.ndarray:
     """(n_events, 2) prices at which each side closes a position; 0 where holding is worth more.
 
     `fill`, `value` are (n_events, 2, offsets): chance and worth ($0.001) of a fill for an order sent now,
     0, 1, 2 ... ticks behind the best price. Worth is against the mid after the fill, so it already
     charges selling too cheaply into a rise. An order stays where it is until another price beats it by
-    `margin` of the gain, since moving gives up its place in the queue."""
+    `margin` of the gain, since moving gives up its place in the queue. With `place`, an order is first sent only at a
+    gain of at least that, and then stays while its gain is above zero. `band`: no order while the mid is outside it."""
     gain = np.nan_to_num(fill * (value + eager), nan=-1.0)
     m2 = e["bid"] + e["ask"]
+    if band is not None:
+        gain[(m2 < 2 * band[0]) | (m2 > 2 * band[1])] = -1.0
     tick = np.where((m2 < 200) | (m2 > 1800), 1, 10)
     out = np.zeros((len(m2), 2), np.int32)
     ks = gain.shape[-1]
@@ -168,7 +185,7 @@ def exit_prices(e: dict[str, np.ndarray], fill: np.ndarray, value: np.ndarray, e
         top, at, g, cur = gain[:, s].max(-1).tolist(), gain[:, s].argmax(-1).tolist(), gain[:, s].tolist(), 0
         res = []
         for b, t, k, row, tk in zip(best.tolist(), top, at, g, tick.tolist(), strict=True):
-            if t <= 0:
+            if t <= 0 or (not cur and t < place):
                 cur = 0
             else:
                 off, rest = divmod(b - cur, tk)
@@ -244,7 +261,7 @@ def pull(e: dict[str, np.ndarray], trades: dict[str, np.ndarray], quote: np.ndar
 def score(w: Window, e: dict[str, np.ndarray], fills: dict) -> dict[str, float]:
     """Value of the fills in dollars: marked to the mid some seconds later, and at settlement, after fees.
     Maker fees are zero for this series; fills sold into the book by the holding limit pay the taker fee,
-    0.07 * contracts * p * (1 - p) rounded up to the cent, here per fill."""
+    0.07 * contracts * p * (1 - p) rounded up to a hundredth of a cent per fill, as the exchange charged live."""
     size = fills["size"] / 100
     yes = fills["side"] == YES
     price = np.where(yes, fills["price"], 1000 - fills["price"])      # in yes terms
@@ -252,8 +269,8 @@ def score(w: Window, e: dict[str, np.ndarray], fills: dict) -> dict[str, float]:
     mid = (e["bid"] + e["ask"]) / 2
     taker = fills.get("taker", np.zeros(size.size, bool))
     p = fills["price"] / 1000
-    fees = float((np.ceil(np.round(7 * size * p * (1 - p), 6)) / 100 * taker).sum())
-    out = {"contracts": float(size.sum()), "taker": float(size[taker].sum()), "fees": fees, "fills": int(size.size), "orders": int(fills["orders"]), "cancels": int(fills["cancels"]), "rejects": int(fills["rejects"]),
+    fees = float((np.ceil(np.round(700 * size * p * (1 - p), 6)) / 10_000 * taker).sum())
+    out = {"contracts": float(size.sum()), "taker": float(size[taker].sum()), "fees": fees, "fills": int(size.size), "orders": int(fills["orders"]), "entries": int(fills.get("entries", 0)), "cancels": int(fills["cancels"]), "rejects": int(fills["rejects"]),
            "rest_s": sum(fills["resting"]) / US, "settle": float((sign * (1000.0 * w.yes_won - price)).sum()) - fees}
     for s in MARKOUTS_S:
         j = np.searchsorted(e["ts"], fills["ts"] + s * US, side="right") - 1

@@ -10,6 +10,11 @@
 //! as they then stand, level by level, after the taker fee. The sale starts `stack` contracts into the book: the
 //! depth our own orders at better prices, filled by the same sweep, would be sold into first. An order's value is
 //! the mean over its pieces, weighted by their sizes.
+//!
+//! With [`Marks::exit`] there is one more value: what the piece brings if we try to leave as a maker first. Once the fill
+//! is known (the order's own delay after it) a bid for the same contracts rests at the best price of the other side, behind
+//! what is there, and follows that best price up, to the back of each new level. What it buys closes the position for a
+//! dollar a pair, with no fee. Whatever is still held at the sale time is sold into the book as above.
 
 use crate::book::{Book, Rows, Steps, Touch, ONE, YES};
 use std::cmp::Reverse;
@@ -52,11 +57,13 @@ pub struct Marks<'a> {
     pub yes_won: bool,
     /// Bound on a value before the close; larger moves are outages.
     pub clip: f64,
+    /// Also value each piece with a resting exit first; one more column, after the sale.
+    pub exit: bool,
 }
 
 impl Marks<'_> {
     fn columns(&self) -> usize {
-        self.mid.len() + 1
+        self.mid.len() + 1 + self.exit as usize
     }
 
     /// Value of `got` contracts of `side` bought at `price`, as of column `k` and the book at that time.
@@ -117,6 +124,19 @@ fn settle(pending: &mut BinaryHeap<Piece>, until: i64, book: &Book, ask: &Ask, p
     }
 }
 
+/// A piece of a fill being closed by a resting bid on the other side.
+struct Leaving {
+    i: usize,
+    /// The side the bid is on: the other side from the order's.
+    side: usize,
+    q: Resting,
+    joined: bool,
+    /// When the bid can next join the book.
+    at: i64,
+    /// When what is left is sold into the book.
+    due: i64,
+}
+
 struct Live {
     i: usize,
     side: usize,
@@ -144,6 +164,31 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
     let mut steps = Steps::new(rows);
     let mut fifo = (ask.cancels == CancelModel::Matched).then(Fifo::new);
     let mut live: Vec<Live> = vec![];
+    let mut leaving: Vec<Leaving> = vec![];
+    let exit_col = ask.marks.as_ref().filter(|m| m.exit).map(|m| m.mid.len() + 1);
+    // Exit bids due to join by `now` go to the back of the other side's best price as it stands.
+    let rest = |leaving: &mut Vec<Leaving>, book: &Book, fifo: &Option<Fifo>, now: i64| {
+        for x in leaving.iter_mut().filter(|x| !x.joined && x.at <= now) {
+            let p = book.best[x.side];
+            if p > 0 {
+                x.q.price = p;
+                x.q.ahead = book.size[x.side][p as usize];
+                x.q.seq = fifo.as_ref().map_or(0, |f| f.back());
+                x.joined = true;
+            }
+        }
+    };
+    // What exit bids still hold at their sale time is sold into the bids of the order's side, as the book was until `until`.
+    let sell = |leaving: &mut Vec<Leaving>, book: &Book, until: i64, paid: &[i32], sum: &mut [f64]| {
+        let (Some(m), Some(k)) = (&ask.marks, exit_col) else { return };
+        leaving.retain(|x| {
+            if x.due >= until {
+                return true;
+            }
+            sum[x.i * m.columns() + k] += x.q.left as f64 * m.value(book, x.due, m.mid.len(), 1 - x.side, paid[x.i], x.q.left, m.stack[x.i]);
+            false
+        });
+    };
     let (mut credit, mut cancels) = (vec![], vec![]);
     let mut last = Touch::default();
     let (mut t, mut event, mut next) = (0usize, 0i64, 0usize);
@@ -169,9 +214,21 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
         while t < trades.ts.len() && trades.ts[t] < step.ts + 1000 {
             let ts = trades.ts[t];
             join(&mut live, &steps, &fifo, ts, &mut out);
+            sell(&mut leaving, &steps.book, ts, &paid, &mut sum);
+            rest(&mut leaving, &steps.book, &fifo, ts);
             let (s, price) = trades.maker(t);
             if let Some(f) = fifo.as_mut() {
                 f.trade(s, price, trades.size[t]);
+            }
+            if let (Some(m), Some(k)) = (&ask.marks, exit_col) {
+                leaving.retain_mut(|x| {
+                    if x.joined && x.side == s {
+                        let got = x.q.trade(price, trades.size[t]);
+                        // A pair pays a dollar: the profit is what the two sides cost less than that.
+                        sum[x.i * m.columns() + k] += got as f64 * (ONE - paid[x.i] - x.q.price) as f64;
+                    }
+                    x.q.left > 0
+                });
             }
             live.retain_mut(|o| {
                 if o.side != s || !o.joined {
@@ -193,6 +250,10 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
                         for (k, after) in m.mid.iter().chain([&m.sale]).enumerate() {
                             pending.push(Reverse((ts + after, o.i, k, got)));
                         }
+                        if m.exit {
+                            let q = Resting { price: 0, left: got, ahead: 0, seq: 0 };
+                            leaving.push(Leaving { i: o.i, side: 1 - o.side, q, joined: false, at: ts + ask.delay[o.i], due: ts + m.sale });
+                        }
                     }
                 }
                 o.q.left > 0
@@ -203,9 +264,15 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
             t += 1;
         }
         join(&mut live, &steps, &fifo, step.ts, &mut out);
+        sell(&mut leaving, &steps.book, step.ts, &paid, &mut sum);
+        rest(&mut leaving, &steps.book, &fifo, step.ts);
         if step.snapshot {
             if let Some(f) = fifo.as_mut() {
                 f.snapshot(rows, &step);
+            }
+            // A reconnect: no resting order survives it.
+            for x in leaving.iter_mut().filter(|x| x.joined) {
+                (x.joined, x.at) = (false, step.ts + 1000 + ask.delay[x.i]);
             }
         }
         if steps.book.ready && !step.snapshot {
@@ -213,6 +280,9 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
             for c in &cancels {
                 for o in live.iter_mut().filter(|o| o.joined && o.side == c.side) {
                     o.q.cancel(c, ask.cancels, &mut rng);
+                }
+                for x in leaving.iter_mut().filter(|x| x.joined && x.side == c.side) {
+                    x.q.cancel(c, ask.cancels, &mut rng);
                 }
             }
             if let Some(f) = fifo.as_mut() {
@@ -223,6 +293,10 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
         // A piece due before this step is valued against the book as it was until now.
         settle(&mut pending, step.ts, &steps.book, ask, &paid, &mut sum);
         steps.apply(&step);
+        // An exit bid no longer at the best price of its side moves up to it, once the change is seen and the order lands.
+        for x in leaving.iter_mut().filter(|x| x.joined && steps.book.best[x.side] > x.q.price) {
+            (x.joined, x.at) = (false, step.ts + 1000 + ask.delay[x.i]);
+        }
         let touch = steps.book.touch();
         if !steps.book.ready || touch == last {
             continue;
@@ -250,6 +324,7 @@ pub fn run(rows: &Rows, trades: &Trades, ask: &Ask) -> Result<Labels, String> {
         return Err(format!("order {next} is for event {}, but there are {event}", ask.event[next]));
     }
     settle(&mut pending, i64::MAX, &steps.book, ask, &paid, &mut sum);
+    sell(&mut leaving, &steps.book, i64::MAX, &paid, &mut sum);
     out.value = (0..n * cols).map(|j| (sum[j] / (out.filled[(j / cols) * h + h - 1].max(1)) as f64) as f32).collect();
     Ok(out)
 }
@@ -295,7 +370,7 @@ mod tests {
             size: &[100, 300, 100, -100, -100, 60, 5], snap: &[true, true, true, false, false, false, false], seq: &[0, 0, 0, 1, 2, 3, 4],
         };
         let trades = Trades { ts: &[30_500, 40_500], price: &[400, 400], size: &[150, 100], taker_yes: &[false, false] };
-        let marks = Marks { mid: &[20_000], sale: sale_after, stack: &[stack], close, yes_won: true, clip: 500.0 };
+        let marks = Marks { mid: &[20_000], sale: sale_after, stack: &[stack], close, yes_won: true, clip: 500.0, exit: false };
         let ask = Ask { event: &[0], side: &[0], price: &[0], share: &[-1.0], delay: &[10_000], horizons: &[100_000], size: &[size], cancels: CancelModel::Pessimistic, marks: Some(marks) };
         let l = run(&rows, &trades, &ask).unwrap();
         (l.filled, l.value)
@@ -332,6 +407,35 @@ mod tests {
         assert!((value[1] as f64 - (390.0 - fee(390.0) - 400.0)).abs() < 1e-4, "{value:?}");
         // More than the book holds: what is left is worth nothing, up to the clip.
         assert_eq!(valued(50, 400, 60_000, i64::MAX).1[1], -400.0);
+    }
+
+    /// As `valued`, with a no bid of 80 @ 590 and a yes taker buying `bought` at 41 ms, then 30 more at 50 ms once the
+    /// no bids moved up to 595. Returns (sale, exit) per contract for a 50-lot filled at 30.5 ms.
+    fn left(bought: i64, delay: i64) -> Vec<f32> {
+        let rows = Rows {
+            ts: &[0, 0, 0, 30_000, 41_000, 42_000, 50_000, 200_000], side: &[0, 0, 1, 0, 1, 1, 1, 1], price: &[400, 390, 590, 400, 590, 595, 595, 590],
+            size: &[100, 300, 80, -100, -bought.min(80), 20, -20, 5], snap: &[true, true, true, false, false, false, false, false], seq: &[0, 0, 0, 1, 2, 3, 4, 5],
+        };
+        let trades = Trades { ts: &[30_500, 41_500, 50_500], price: &[400, 410, 405], size: &[150, bought, 30], taker_yes: &[false, true, true] };
+        let marks = Marks { mid: &[20_000], sale: 60_000, stack: &[0], close: i64::MAX, yes_won: true, clip: 500.0, exit: true };
+        let ask = Ask { event: &[0], side: &[0], price: &[0], share: &[-1.0], delay: &[delay], horizons: &[100_000], size: &[50], cancels: CancelModel::Pessimistic, marks: Some(marks) };
+        run(&rows, &trades, &ask).unwrap().value[1..].to_vec()
+    }
+
+    #[test]
+    fn a_resting_exit_closes_what_the_other_side_trades_through_to() {
+        // Bought 50 yes at 400. The exit bid joins the no side at 590 behind 80 (at 35.5 ms). 100 trade there: 20 reach us
+        // and make 1000 - 400 - 590 = 10 each. The bid then follows the best price to 595, behind the 20 there; 30 trade,
+        // 10 reach us and make 5 each. The last 20 are sold at 90.5 ms into the yes bid of 390, as the first sale is.
+        let v = left(100, 5_000);
+        let sale = 390.0 - fee(390.0) - 400.0;
+        assert!((v[0] as f64 - sale).abs() < 1e-3, "{v:?}");
+        assert!((v[1] as f64 - (20.0 * 10.0 + 10.0 * 5.0 + 20.0 * sale) / 50.0).abs() < 1e-3, "{v:?}");
+        // Everything trades: the exit is all maker, and better than any sale.
+        assert_eq!(left(130, 5_000)[1], 10.0);
+        // Too slow to join before the trades: only the sale is left.
+        let slow = left(100, 30_000);
+        assert!((slow[1] - slow[0]).abs() < 1e-3, "{slow:?}");
     }
 
     #[test]

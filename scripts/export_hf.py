@@ -39,10 +39,11 @@ def main() -> None:
                          "order_features": orders.SIZED_FEATURES if sized else orders.ORDER_FEATURES, "parameters": sum(v.numel() for v in sd.values())},
         "inputs": {**{k: (list(v) if isinstance(v, tuple) else v) for k, v in mc.items()},
                    "tensors": {"events": "(batch, channels, context) float32", "globals": "(batch, globals) float32", "orders": "(batch, n_orders, order_features) float32"}},
-        "outputs": {"fill_logits_ms": list(orders.FILL_MS), "value_marks": list(orders.mark_names(tuple(cfg["marks_s"]), cfg["hold_s"])), "value_unit": "cents per contract",
+        "outputs": {"fill_logits_ms": list(orders.FILL_MS), "value_marks": list(orders.mark_names(tuple(cfg["marks_s"]), cfg["hold_s"], bool(cfg.get("exit")))), "value_unit": "cents per contract",
                     "fill": "sigmoid(logit) is the share of the order filled within each horizon"},
         "labels": {"market": "Kalshi KXBTC15M", "queue": orders.QUEUE, "order_size_contracts": [1, orders.MAX_SIZE] if sized else 10, "hold_s": cfg["hold_s"],
-                   "sale_delay_ms": orders.OUT_DELAY_US // 1000, "taker_fee": "ceil(7% * p * (1 - p)) per contract on the sale"},
+                   "sale_delay_ms": (orders.LIVE_OUT_DELAY_US if cfg.get("exit") else orders.OUT_DELAY_US) // 1000, "round_trip_ms": list(orders.LIVE_DELAY_MS if cfg.get("exit") else orders.DELAY_MS),
+                   "taker_fee": "7% * p * (1 - p) per contract on the sale"},
         "training": {**cfg, "step": d["step"], "weights": "EMA of the trained weights", "git": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()},
     }
     if a.days:

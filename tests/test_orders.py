@@ -292,3 +292,39 @@ def test_one_level_of_the_ladder_is_the_single_order_replay(world):
         b = w.simulate_ladder(np.full((n, 2, 1), 10.0), data_delay_ms=10, order_delay_ms=10, max_pos=10_000, queue=queue, topup=2.0)
         assert a["size"].size > 50 and all(np.array_equal(a[k], b[k]) for k in ("ts", "side", "price", "size", "placed"))
         assert (b["level"] == 0).all() and (b["order"] == 1000).all()
+
+
+def test_live_labels_add_the_resting_exit_and_a_cut_market_is_labelled_per_stretch(world, tmp_path):
+    p, w, store, _ = world
+    names = orders.mark_names(exit=True)
+    assert orders.build_day(p / "raw", p / "events", tmp_path / "live", DAY, jobs=1, live=True) == 1
+    o = orders.Orders(store, tmp_path / "live", [DAY], CFG.context, names)
+    fill, mark, ok = o.c["fill"].float() / 255, o.c["mark"].float(), o.c["ok"]
+    assert mark.shape[-1] == len(names) == len(orders.MARKS) + 1 and (o.c["delay"] < orders.LIVE_DELAY_MS[1] * 1000).all()
+    assert (mark[(fill[..., -1] == 0) & ok] == 0).all()
+    # Leaving through a resting bid first is worth more on average than selling everything into the book, and never
+    # more than the spread it could earn plus the largest move.
+    hit = (fill[..., -1] > 0) & ok
+    assert mark[..., -1][hit].mean() > mark[..., -2][hit].mean() + 5 and mark[..., -1].abs().max() <= orders.CLIP
+
+    # The same market cut by a reconnect: two stretches, each cached and labelled on its own rows, none too near a cut.
+    write_hour(tmp_path / "raw", reconnect_at=3000)
+    build_day(tmp_path / "raw", tmp_path / "events", DAY)
+    assert orders.build_day(tmp_path / "raw", tmp_path / "events", tmp_path / "cut", DAY, jobs=1, live=True) == 2
+    a, b = load_hour(tmp_path / "raw", OPEN)
+    z = np.load(tmp_path / "cut" / f"date={DAY}.npz")
+    assert z["markets"].tolist() == [TICKER, f"{TICKER}@1"]
+    na = a.events(1)["ts"].size
+    ts = np.concatenate([a.events(1)["ts"], b.events(1)["ts"]])[z["row"]]
+    first = z["row"] < na
+    assert first.any() and (~first).any() and ts[first].max() < a.last_us - orders.LABEL_TAIL_S * 1_000_000 and ts[~first].min() >= b.first_us
+
+
+def test_the_order_cap_stops_entries_but_not_exits(world):
+    _, w, _, _ = world
+    e = w.events(1)
+    always = np.ones((e["ts"].size, 2), bool)
+    free, capped = (w.simulate(always, data_delay_ms=1, order_delay_ms=2, max_hold_s=5, max_orders=n) for n in (0, 20))
+    assert free["entries"] > 20 and capped["entries"] == 20 and capped["orders"] >= 20
+    pos = np.cumsum(np.where(capped["side"] == 0, capped["size"], -capped["size"]))
+    assert pos[-1] == 0 and capped["size"].sum() < free["size"].sum()

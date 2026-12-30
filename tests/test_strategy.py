@@ -59,3 +59,28 @@ def test_pull_takes_the_best_price_away_after_trades_eat_the_level():
     prices = np.stack([np.array([500, 500, 490, 500, 500]), np.zeros(5, int)], 1)
     out = pull(e, trades, prices, 0.2, 5, 15)
     assert out[:, 0].tolist() == [500, 0, 490, 0, 500]                  # a deeper order is left alone
+
+
+def test_an_entry_needs_more_gain_to_start_than_to_stay_and_keeps_to_its_band():
+    from chud_predictor.strategy import exit_prices
+
+    e = events([400] * 6 + [950], [410] * 6 + [960])
+    fill = np.full((7, 2, 2), 0.5)
+    value = np.zeros((7, 2, 2))
+    value[:, 0, 0] = [1.0, 3.0, 5.0, 1.0, -1.0, 3.0, 9.0]             # gain at the best price: half of this
+    plain = exit_prices(e, fill, value)
+    assert plain[:, 0].tolist() == [400, 400, 400, 400, 0, 400, 950] and not plain[:, 1].any()
+    # Sent only at a gain of 2, kept while above zero, and sent again only at 2.
+    assert exit_prices(e, fill, value, place=2.0)[:, 0].tolist() == [0, 0, 400, 400, 0, 0, 950]
+    assert exit_prices(e, fill, value, band=(100, 900))[:, 0].tolist() == [400, 400, 400, 400, 0, 400, 0]
+
+
+def test_the_taker_fee_is_rounded_up_to_a_hundredth_of_a_cent():
+    from types import SimpleNamespace
+
+    from chud_predictor.strategy import score
+
+    # One contract of yes bought at 42 cents by a forced sale: 7% of 0.42 x 0.58 is 1.7052 cents, charged as 1.71.
+    fills = {"ts": np.array([0]), "side": np.array([0]), "price": np.array([420]), "size": np.array([100]), "taker": np.array([True]), "orders": 1, "cancels": 0, "rejects": 0, "resting": (0, 0)}
+    s = score(SimpleNamespace(yes_won=True), events([420], [430]), fills)
+    assert s["fees"] == pytest.approx(0.0171) and s["settle"] == pytest.approx(0.58 - 0.0171)

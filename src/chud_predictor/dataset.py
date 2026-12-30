@@ -61,9 +61,10 @@ def extra_columns(w: Window, ts: np.ndarray, flow: tuple[np.ndarray, np.ndarray]
     now = w.received(ts)
     out: dict[str, np.ndarray] = {"flow": np.log1p(np.stack(flow, 1) / 100)}
     # Trades by the exchange's clock, like the book changes they cause: both come over one connection.
-    tape = np.stack([np.concatenate([[0], np.cumsum(np.where(side, w.trades["size"], 0))]) for side in (w.trades["taker_yes"], ~w.trades["taker_yes"])], 1)
-    upto = np.searchsorted(w.trades["ts"], ts + 1000, side="left")
-    out["flow_long"] = np.log1p(np.concatenate([tape[upto] - tape[np.searchsorted(w.trades["ts"], ts + 1000 - k, side="left")] for k in FLOW_WINDOWS_US], 1) / 100)
+    tr = w.tape or w.trades                                       # a stretch of a cut market still knows the trades before it
+    tape = np.stack([np.concatenate([[0], np.cumsum(np.where(side, tr["size"], 0))]) for side in (tr["taker_yes"], ~tr["taker_yes"])], 1)
+    upto = np.searchsorted(tr["ts"], ts + 1000, side="left")
+    out["flow_long"] = np.log1p(np.concatenate([tape[upto] - tape[np.searchsorted(tr["ts"], ts + 1000 - k, side="left")] for k in FLOW_WINDOWS_US], 1) / 100)
 
     # Newest value first seen, in order of arrival.
     o = np.argsort(w.index_recv, kind="stable")
@@ -161,6 +162,31 @@ def build_day(raw: Path, out: Path, day: date) -> dict:
     tmp.write_text(json.dumps(info))
     os.replace(tmp, meta)
     return info
+
+
+def extend_day(raw: Path, out: Path, day: date) -> dict:
+    """Append to a day already built the windows the loader finds now and the cache lacks: the clean stretches of markets
+    cut by a reconnect. Rows already cached keep their place, so labels made against them still fit. The extra columns are
+    rebuilt for the whole day, which also checks that every cached market still has the events it had."""
+    d = out / f"date={day}"
+    meta = json.loads((d / "meta.json").read_text())
+    have = {m["ticker"] for m in meta["windows"]}
+    parts = [p for h in iter_hours(raw, day, day) for p in _hour(raw, h)[0] if p[0]["ticker"] not in have]
+    if not parts:
+        return {"day": str(day), "added": 0, "events": 0}
+    for name, (dtype, _) in COLUMNS.items():
+        tmp = d / f"{name}.tmp.npy"
+        np.save(tmp, np.concatenate([np.load(d / f"{name}.npy"), *(c[name].astype(dtype) for _, c in parts)]))
+    for name in COLUMNS:
+        os.replace(d / f"{name}.tmp.npy", d / f"{name}.npy")
+    add = sum(m["n"] for m, _ in parts)
+    meta["windows"] += [m for m, _ in parts]
+    meta["events"] += add
+    tmp = d / "meta.tmp"
+    tmp.write_text(json.dumps(meta))
+    os.replace(tmp, d / "meta.json")
+    (d / "extras.json").unlink(missing_ok=True)
+    return {"day": str(day), "added": len(parts), "events": add}
 
 
 def add_extras(raw: Path, coinbase: Path, out: Path, day: date) -> dict:

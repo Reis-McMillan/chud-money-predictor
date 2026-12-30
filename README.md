@@ -24,8 +24,13 @@ Pipeline: `download` + `kalshi` (raw data) → `build` (rebuild books, cache tou
   `perp-trades`), which nothing here reads yet. Kalshi's trade time, floored to the millisecond, equals the timestamp of
   the book change it caused, so trades and cancels can be told apart exactly.
 - Kalshi's public rate limit allows about four pages of trades a second: 20 to 40 minutes per day of markets.
-- Book rows are replayed in the order the recorder received them (`received_at`, then `seq`). Markets with a
-  sequence gap, a reconnect, or no full recording are left out and counted.
+- Book rows are replayed in the order the recorder received them (`received_at`, then `seq`). A market cut by a
+  reconnect, a sequence gap or a recording that stops early is used in clean stretches: each starts at a snapshot,
+  runs to the next cut, and counts if it is at least two minutes long. The first stretch keeps the market's ticker,
+  later ones are named `TICKER@k`. No model input, label or replayed order crosses a cut: labels stop 25 s before a
+  stretch that ends early, and replays stop quoting 10 s plus the holding limit before it.
+  `scripts/extend_events.py` appends the stretches to days cached before this existed; rows already cached keep
+  their place.
 
 Units throughout: prices in $0.001, sizes in 0.01 contract, time in µs. Both sides are bids: a no bid at
 `q` is a yes offer at `1 - q`.
@@ -97,7 +102,12 @@ uv run chudp backtest 2026-11-22 2026-11-28 --values fills1 --horizon 0
   position limit. Maker fees are zero for this series.
 - Our orders do not change the recorded flow, so keep sizes small against the touch (thousands of contracts).
 
+- **Fees.** Maker fees are zero. A forced sale pays 7% × contracts × p(1−p), rounded up to a hundredth of a cent
+  per fill, as the exchange charged live.
+- **Order cap.** `max_orders` stops entry orders after that many in a market, as the live engine does (200).
+
 `mark10` values fills at the mid ten seconds later, `settle` at the market's result. Intervals resample days.
+The summary also gives entry orders a market and per fill, and the share of book states at which an entry was wanted.
 
 ## Model
 
@@ -134,6 +144,16 @@ overstates what a fill is worth. [orders.py](src/chud_predictor/orders.py) learn
 hypothetical orders (both sides; sent now or already resting at some place in the queue; at the best price or one
 to three ticks behind) and records whether each fills and the mid afterwards. A small head on the frozen
 forecaster then predicts, per order and for 0.1, 0.3, 1 and 3 seconds, the chance of a fill and the value of one.
+
+**Labels for the measured loop** (`build_day(live=True)`, `data/orders_live`). The live run measured a round trip of
+a few milliseconds, so these labels draw it from 1–20 ms instead of 10–110 ms. They also add a mark, `exit5`. The
+older last mark, `out5`, sells every fill into the book 5 s later and pays the taker fee: mid-market that is about
+−2.5¢ whatever happens, and a model that enters on it almost never trades there. `exit5` is what the strategy does:
+once the fill is known, a bid for the same contracts rests at the best price of the other side, behind what is
+there, and follows that price up; what it buys closes the position with no fee, and only what is still held at 5 s
+is sold into the book. `scripts/retrain_live.py` builds the labels, trains on them and on the older set, and replays
+both on the newest days. The `ladder` policy takes `place` (gain needed to send an order, against zero to keep
+one), `band` (no entries while the mid is outside it) and `max_orders`.
 
 The `value` policy rests an order only while a fill is worth more than a threshold, at the order's estimated
 place in the queue. `--exit` sets how a position is closed: `none` (as any other order), `best` (always

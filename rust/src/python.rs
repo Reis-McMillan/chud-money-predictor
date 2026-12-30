@@ -60,13 +60,13 @@ fn touch_events<'py>(
 /// Replays one market against resting orders; see `sim.rs`. Prices: -1 best, 0 none. Times are µs, sizes 0.01 contract.
 /// Keys: `ts side price size event placed taker` per fill, and the counts `orders cancels rejects resting`.
 #[pyfunction]
-#[pyo3(signature = (ts, side, price, size, snap, seq, trade_ts, trade_price, trade_size, taker_yes, entry, exit, *, data_delay, order_delay, order_size, exit_size, max_pos, queue, seed, start, until, values=None, grid=None, keep=0.0, place=0.0, max_hold=0))]
+#[pyo3(signature = (ts, side, price, size, snap, seq, trade_ts, trade_price, trade_size, taker_yes, entry, exit, *, data_delay, order_delay, order_size, exit_size, max_pos, queue, seed, start, until, values=None, grid=None, keep=0.0, place=0.0, max_hold=0, max_orders=0))]
 #[allow(clippy::too_many_arguments)]
 fn simulate<'py>(
     py: Python<'py>, ts: In<'py, i64>, side: In<'py, u8>, price: In<'py, i32>, size: In<'py, i64>, snap: In<'py, bool>,
     seq: In<'py, i64>, trade_ts: In<'py, i64>, trade_price: In<'py, i32>, trade_size: In<'py, i64>, taker_yes: In<'py, bool>,
     entry: In<'py, i32>, exit: In<'py, i32>, data_delay: i64, order_delay: i64, order_size: i64, exit_size: i64, max_pos: i64, queue: &str, seed: u64, start: i64, until: i64,
-    values: Option<In<'py, f32>>, grid: Option<In<'py, f32>>, keep: f32, place: f32, max_hold: i64,
+    values: Option<In<'py, f32>>, grid: Option<In<'py, f32>>, keep: f32, place: f32, max_hold: i64, max_orders: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rows = Rows {
         ts: ts.as_slice()?, side: side.as_slice()?, price: price.as_slice()?, size: size.as_slice()?, snap: snap.as_slice()?, seq: seq.as_slice()?,
@@ -75,7 +75,7 @@ fn simulate<'py>(
     let trades = Trades { ts: trade_ts.as_slice()?, price: trade_price.as_slice()?, size: trade_size.as_slice()?, taker_yes: taker_yes.as_slice()? };
     let (en, ex) = (entry.as_slice()?, exit.as_slice()?);
     let cancels = cancel_model(queue, seed)?;
-    let p = sim::Params { data_delay, order_delay, size: order_size, exit_size, max_pos, cancels, from: start, until, max_hold };
+    let p = sim::Params { data_delay, order_delay, size: order_size, exit_size, max_pos, cancels, from: start, until, max_hold, max_orders };
     let values = match (&values, &grid) {
         (Some(v), Some(g)) => Some(sim::Values { v: v.as_slice()?, grid: g.as_slice()?, keep, place }),
         (None, None) => None,
@@ -91,6 +91,7 @@ fn simulate<'py>(
     d.set_item("placed", o.fills.iter().map(|f| f.placed).collect::<Vec<_>>().into_pyarray(py))?;
     d.set_item("taker", o.fills.iter().map(|f| f.taker).collect::<Vec<_>>().into_pyarray(py))?;
     d.set_item("orders", o.orders)?;
+    d.set_item("entries", o.entries)?;
     d.set_item("cancels", o.cancels)?;
     d.set_item("rejects", o.rejects)?;
     d.set_item("resting", (o.resting[0], o.resting[1]))?;
@@ -134,15 +135,15 @@ fn simulate_ladder<'py>(
 }
 
 /// Outcomes of orders we did not place; see `orders.rs`. Keys: `status first filled` (`filled` is flat,
-/// orders by horizons) and, with `stack` and `marks`, `value` (flat, orders by mid marks + 1).
+/// orders by horizons) and, with `stack` and `marks`, `value` (flat, orders by mid marks + 1, or + 2 with `exit`).
 #[pyfunction]
-#[pyo3(signature = (ts, side, price, size, snap, seq, trade_ts, trade_price, trade_size, taker_yes, event, order_side, order_price, share, delay, horizons, *, order_size, queue, seed, stack=None, marks=None, sale=0, close=0, yes_won=false, clip=500.0))]
+#[pyo3(signature = (ts, side, price, size, snap, seq, trade_ts, trade_price, trade_size, taker_yes, event, order_side, order_price, share, delay, horizons, *, order_size, queue, seed, stack=None, marks=None, sale=0, close=0, yes_won=false, clip=500.0, exit=false))]
 #[allow(clippy::too_many_arguments)]
 fn order_labels<'py>(
     py: Python<'py>, ts: In<'py, i64>, side: In<'py, u8>, price: In<'py, i32>, size: In<'py, i64>, snap: In<'py, bool>,
     seq: In<'py, i64>, trade_ts: In<'py, i64>, trade_price: In<'py, i32>, trade_size: In<'py, i64>, taker_yes: In<'py, bool>,
     event: In<'py, i64>, order_side: In<'py, u8>, order_price: In<'py, i32>, share: In<'py, f32>, delay: In<'py, i64>, horizons: In<'py, i64>,
-    order_size: In<'py, i64>, queue: &str, seed: u64, stack: Option<In<'py, i64>>, marks: Option<In<'py, i64>>, sale: i64, close: i64, yes_won: bool, clip: f64,
+    order_size: In<'py, i64>, queue: &str, seed: u64, stack: Option<In<'py, i64>>, marks: Option<In<'py, i64>>, sale: i64, close: i64, yes_won: bool, clip: f64, exit: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rows = Rows {
         ts: ts.as_slice()?, side: side.as_slice()?, price: price.as_slice()?, size: size.as_slice()?, snap: snap.as_slice()?, seq: seq.as_slice()?,
@@ -153,7 +154,7 @@ fn order_labels<'py>(
         event: event.as_slice()?, side: order_side.as_slice()?, price: order_price.as_slice()?, share: share.as_slice()?, delay: delay.as_slice()?, horizons: horizons.as_slice()?,
         size: order_size.as_slice()?, cancels: cancel_model(queue, seed)?,
         marks: match (&stack, &marks) {
-            (Some(stack), Some(mid)) => Some(orders::Marks { mid: mid.as_slice()?, sale, stack: stack.as_slice()?, close, yes_won, clip }),
+            (Some(stack), Some(mid)) => Some(orders::Marks { mid: mid.as_slice()?, sale, stack: stack.as_slice()?, close, yes_won, clip, exit }),
             (None, None) => None,
             _ => return Err(err("stack and marks go together")),
         },

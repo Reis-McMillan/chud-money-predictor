@@ -36,7 +36,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .model import CausalDown, ModelConfig, QuantileDiT
-from .store import WINDOW_S, Store, tick
+from .store import Store, tick
 from .train import day_range, load
 from .windows import US, iter_hours, load_hour
 
@@ -47,9 +47,10 @@ FILL_MS = (100, 300, 1000, 3000, 10_000)
 MARKS_S = (1, 3, 5, 10)
 HOLD_S = 5
 #: The last mark: sold at the bid `HOLD_S` (plus a 50 ms order delay) after the fill, less the taker fee.
-def mark_names(marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S) -> tuple[str, ...]:
-    """Names of the value outputs: the mid marks, then the sale `hold_s` after the fill."""
-    return (*(f"{s:g}s" for s in marks_s), f"out{hold_s:g}")
+def mark_names(marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S, exit: bool = False) -> tuple[str, ...]:
+    """Names of the value outputs: the mid marks, then the sale `hold_s` after the fill, then (`exit`) the resting exit
+    with the sale for what it leaves."""
+    return (*(f"{s:g}s" for s in marks_s), f"out{hold_s:g}", *((f"exit{hold_s:g}",) if exit else ()))
 
 
 MARKS = mark_names()
@@ -59,6 +60,12 @@ SELECT_ON = MARKS[-1]                   # checkpoints are kept by the gain at th
 #: Shares of the level ahead at which forecasts are written; an order sent now is one more column.
 GRID = (0.0, 0.1, 0.25, 0.5, 0.75, 1.0)
 DELAY_MS = (10, 110)          # round trip, uniform
+#: Labels for the loop as measured live (`docs/live-2026-12-29.md`): a round trip of a few milliseconds, the forced sale
+#: landing 5 ms after it is due, and the value of leaving through a resting exit as one more mark.
+LIVE_DELAY_MS = (1, 20)
+LIVE_OUT_DELAY_US = 5_000
+#: A stretch of a cut market is labelled up to this long before it ends: the last fill horizon, then the last mark.
+LABEL_TAIL_S = 25
 CLIP = 500.0                  # $0.001; larger moves are outages
 #: Per sampled event, yes and no of each: sent now, resting; then the same behind the best price.
 SIDES = (0, 1) * 4
@@ -78,20 +85,22 @@ SIZE_BUCKETS = ((0, 10), (10, 50), (50, 150), (150, MAX_SIZE))
 
 # -- labels ------------------------------------------------------------------------------------------
 
-def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S, max_size: int = 0) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
+def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S, max_size: int = 0, live: bool = False) -> dict[str, dict[str, np.ndarray]]:  # noqa: ANN001
     out = {}
     for w in load_hour(raw, hour):
         if w.problem:
             continue
         e = w.events(1)
         rng = np.random.default_rng(w.open_us // US)
-        t = e["ts"] - w.open_us
-        ok = np.flatnonzero((t >= 30 * US) & (t < (WINDOW_S - 60) * US))
+        lo, hi = w.bounds(30, 60, LABEL_TAIL_S)
+        ok = np.flatnonzero((e["ts"] >= lo) & (e["ts"] < hi))
+        if ok.size < every:
+            continue
         ok = np.sort(rng.choice(ok, ok.size // every, replace=False))
         n = ok.size
         side = np.tile(np.array(SIDES, np.uint8), (n, 1))
         share = np.where(np.arange(M) % 4 < 2, -1.0, rng.random((n, M)) ** 1.5).astype(np.float32)
-        delay = np.repeat(rng.integers(DELAY_MS[0] * 1000, DELAY_MS[1] * 1000, (n, 1)), M, 1)
+        delay = np.repeat(rng.integers(*(x * 1000 for x in (LIVE_DELAY_MS if live else DELAY_MS)), (n, 1)), M, 1)
         offset = np.where(np.arange(M) < 4, 0, rng.integers(1, 1 + max(OFFSETS), (n, M))).astype(np.int8)
         m2 = e["bid"][ok] + e["ask"][ok]
         tk = np.where((m2 < 200) | (m2 > 1800), 1, 10)[:, None]
@@ -99,6 +108,15 @@ def _hour(raw: Path, hour, every: int, marks_s: tuple[float, ...] = MARKS_S, hol
         price = best - offset * tk
         real = price > 0
         args = (np.repeat(ok, M), side.ravel(), share.ravel(), delay.ravel(), np.array(FILL_MS) * 1000)
+        if live:
+            # Ten contracts, valued in the replay: sold into the bids as they stand, and left through a resting exit.
+            r = w.order_labels(*args, price=np.where(real, price, 0).ravel(), queue=QUEUE, size=10, stack=np.zeros(n * M), marks_us=np.round(np.array(marks_s) * US),
+                               sale_us=round(hold_s * US) + LIVE_OUT_DELAY_US, clip=CLIP, exit=True)
+            out[w.ticker] = {
+                "row": ok, "share": share.astype(np.float16), "offset": offset, "delay": delay[:, 0].astype(np.int32), "ok": (r["status"] == 0).reshape(n, M) & real,
+                "fill": np.round(r["filled"].reshape(n, M, -1) / 1000 * 255).astype(np.uint8), "mark": r["value"].reshape(n, M, -1).astype(np.float16),
+            }
+            continue
         if not max_size:
             r = w.order_labels(*args, price=np.where(real, price, 0).ravel(), queue=QUEUE)
             out[w.ticker] = {
@@ -143,25 +161,28 @@ def marks(w, e: dict[str, np.ndarray], first: np.ndarray, side: np.ndarray, pric
 
 
 def build_day(raw: Path, events: Path, out: Path, day: date, every: int = 5, jobs: int = 12, marks_s: tuple[float, ...] = MARKS_S, hold_s: float = HOLD_S,
-              max_size: int = 0) -> int:
+              max_size: int = 0, live: bool = False) -> int:
     """Label one day. `row` counts from the day's first cached event. Returns how many markets have labels.
-    `max_size` > 0 writes sized labels: orders of 1 to `max_size` contracts, with `size` and `stack`."""
+    `max_size` > 0 writes sized labels: orders of 1 to `max_size` contracts, with `size` and `stack`.
+    `live` writes labels for the measured loop (`LIVE_DELAY_MS`), with the exit mark, stored as training reads them."""
     path = out / f"date={day}.npz"
     if path.exists():
         return len(np.load(path)["markets"])
     with ProcessPoolExecutor(jobs, mp_context=get_context("spawn")) as ex:
-        got = {k: v for part in ex.map(partial(_hour, raw, every=every, marks_s=marks_s, hold_s=hold_s, max_size=max_size), iter_hours(raw, day, day)) for k, v in part.items()}
+        got = {k: v for part in ex.map(partial(_hour, raw, every=every, marks_s=marks_s, hold_s=hold_s, max_size=max_size, live=live), iter_hours(raw, day, day)) for k, v in part.items()}
     meta = json.loads((events / f"date={day}" / "meta.json").read_text())
     at, parts, names = 0, [], []
     for w in meta["windows"]:
         if w["ticker"] in got:
             d = got[w["ticker"]]
+            if d["row"].size and d["row"].max() >= w["n"]:
+                raise ValueError(f"{w['ticker']}: labels for event {d['row'].max()}, {w['n']} cached; extend or rebuild {day}")
             parts.append({**d, "row": d["row"] + at})
             names.append(w["ticker"])
         at += w["n"]
     if parts:
         out.mkdir(parents=True, exist_ok=True)
-        np.savez(path, markets=np.array(names), marks=np.array(mark_names(marks_s, hold_s)), **{k: np.concatenate([p[k] for p in parts]) for k in parts[0]})
+        np.savez(path, markets=np.array(names), marks=np.array(mark_names(marks_s, hold_s, live)), **{k: np.concatenate([p[k] for p in parts]) for k in parts[0]})
     return len(parts)
 
 
@@ -186,7 +207,7 @@ class Orders:
             for k in ("row", "share", "offset", "delay", "ok", "fill", "mark", *(k for k in ("size", "stack") if k in z)):
                 v = z[k] + starts[str(d)] if k == "row" else z[k]
                 # Compact, so months of labels fit next to the events: see `batch` for the way back.
-                v = np.round(v * 255).astype(np.uint8) if k == "fill" else v.astype(np.float16) if k in ("share", "mark") else v
+                v = v if v.dtype == np.uint8 else np.round(v * 255).astype(np.uint8) if k == "fill" else v.astype(np.float16) if k in ("share", "mark") else v
                 cols.setdefault(k, []).append(torch.from_numpy(v))
         c = {k: torch.cat(v) for k, v in cols.items()}
         first = torch.zeros(store.n, dtype=torch.bool)
@@ -389,10 +410,13 @@ class OrderConfig:
     sized: bool = False
     #: store columns kept in main memory instead of on the GPU, when the days no longer fit there
     host: tuple[str, ...] = ()
+    #: the labels carry the resting-exit mark (`build_day(live=True)`), which is then the last output and the one
+    #: checkpoints are chosen by
+    exit: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
-        return mark_names(tuple(self.marks_s), self.hold_s)
+        return mark_names(tuple(self.marks_s), self.hold_s, self.exit)
 
 
 def batch(store: Store, o: Orders, k: Tensor, cfg, with_size: bool = False) -> tuple[Tensor, ...]:  # noqa: ANN001
@@ -529,7 +553,7 @@ def load_orders(path: Path, device: str = "cuda") -> OrderModel:
     mc = ModelConfig(**d["trunk_config"])
     c = d["config"]
     m = OrderModel(encoder(c.get("arch", "dit"), mc, None, c.get("width", 256), c.get("layers", 4), c.get("heads", 8)), mc,
-                   width=c.get("head_width", 384), n_marks=len(c.get("marks_s", MARKS_S)) + 1,
+                   width=c.get("head_width", 384), n_marks=len(c.get("marks_s", MARKS_S)) + 1 + bool(c.get("exit")),
                    n_features=SIZED_FEATURES if c.get("sized") else ORDER_FEATURES).to(device)
     m.load_state_dict(d["model"])
     return m.eval()

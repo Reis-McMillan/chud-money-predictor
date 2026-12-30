@@ -51,12 +51,40 @@ def test_events_match_a_plain_python_rebuild(window):
     assert list(zip(*(e[k].tolist() for k in ("ts", "bid", "bid_size", "ask", "ask_size")), strict=True)) == want
 
 
-@pytest.mark.parametrize(("kw", "problem"), [({"drop": slice(2000, 2003)}, "sequence gap"), ({"reconnect_at": 3000}, "reconnect inside the window"),
-                                            ({"drop": slice(4000, None)}, "not recorded from open to close")])
-def test_damaged_windows_are_flagged(tmp_path, kw, problem):
-    write_hour(tmp_path, **kw)
+def test_a_cut_market_gives_its_clean_stretches(tmp_path):
+    """What is recorded cleanly is kept: up to a sequence gap, on both sides of a reconnect, up to where the recording stops."""
+    write_hour(tmp_path, drop=slice(2000, 2003))
     (w,) = load_hour(tmp_path, OPEN)
-    assert w.problem == problem
+    assert w.problem is None and w.ticker == TICKER and w.first_us <= w.book["ts"][0] and w.last_us == w.book["ts"][-1] < w.close_us
+    assert w.trades["ts"].max() < w.last_us < w.tape["ts"].max()
+    start, until = w.bounds(30, 60, 25)
+    assert until == w.last_us - 25_000_000 and start == w.open_us + 30_000_000
+
+    write_hour(tmp_path, reconnect_at=3000)
+    a, b = load_hour(tmp_path, OPEN)
+    assert (a.ticker, b.ticker) == (TICKER, f"{TICKER}@1") and a.problem is None and b.problem is None
+    assert a.last_us < b.first_us and b.last_us == b.close_us and b.book["snap"][0] and a.book["ts"][-1] < b.book["ts"][0]
+    assert b.trades["ts"].min() >= b.first_us > a.trades["ts"].max()
+    whole = dict(zip(*(load_hour_clean(tmp_path).events(1)[k].tolist() for k in ("ts", "bid")), strict=True))
+    for w in (a, b):
+        e = w.events(1)
+        # Once the snapshot's book has changed, each stretch replays the book the whole market had.
+        assert all(whole.get(t, p) == p for t, p in zip(e["ts"].tolist()[5:], e["bid"].tolist()[5:], strict=True))
+
+    write_hour(tmp_path, drop=slice(4000, None))
+    (w,) = load_hour(tmp_path, OPEN)
+    assert w.problem is None and w.last_us < w.close_us
+
+    write_hour(tmp_path, drop=slice(300, None))
+    (w,) = load_hour(tmp_path, OPEN)
+    assert w.problem == "no usable stretch"
+
+
+def load_hour_clean(tmp_path):
+    clean = tmp_path / "clean"
+    write_hour(clean)
+    (w,) = load_hour(clean, OPEN)
+    return w
 
 
 def test_missing_trades_are_flagged(tmp_path):
