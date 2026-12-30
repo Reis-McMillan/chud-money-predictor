@@ -86,6 +86,7 @@ def _hour(raw: Path, hour: datetime, forecasts: Path | None, values: Path | None
         ret = index_features(w, e["ts"])[:, 1].astype(np.float64)
         vals: dict[float, tuple[np.ndarray, np.ndarray]] = {}
         plans: dict[float, dict[str, np.ndarray]] = {}
+        peaks: dict[tuple, np.ndarray] = {}
         if values is not None:
             for rt in {s.data_delay_ms + s.order_delay_ms for s in scenarios}:
                 p = values / f"{rt:g}" / f"{w.ticker}.npz"
@@ -115,20 +116,24 @@ def _hour(raw: Path, hour: datetime, forecasts: Path | None, values: Path | None
                     v = value[:, :, : len(GRID) + 1, pol.horizon]
                     kw, q = {"values": v, "grid": np.array(GRID), "keep": pol.threshold, "place": pol.threshold + pol.hysteresis}, quotes(pol, e, v)
                 else:
-                    kw, q = {}, exit_prices(e, now_f, now_v, -pol.threshold)
+                    kw, q = {}, exit_prices(e, now_f, now_v, -pol.threshold, place=pol.place, band=pol.band)
                 if pol.exit == "best":
                     kw["exits"] = np.full(q.shape, -1)
                 elif pol.exit == "peak":
-                    xv = now_v if pol.exit_horizon is None else value[:, :, len(GRID):, pol.exit_horizon]
-                    kw["exits"] = exit_prices(e, now_f, xv, pol.eager)
+                    # The same for every policy that leaves the same way, and slow: worked out once a market.
+                    xk = (rt, pol.horizon if pol.exit_horizon is None else pol.exit_horizon, pol.fill, pol.eager)
+                    if xk not in peaks:
+                        peaks[xk] = exit_prices(e, now_f, value[:, :, len(GRID):, xk[1]], pol.eager)
+                    kw["exits"] = peaks[xk]
             else:
                 rows.append({"ticker": w.ticker, "day": w.day, "problem": "no values"})
                 continue
             if pol.pull:
                 q = pull(e, w.trades, q, *pol.pull)
-            f = w.simulate(q, **kw, data_delay_ms=s.data_delay_ms, order_delay_ms=s.order_delay_ms, size=s.size, max_pos=s.max_pos, queue=s.queue, max_hold_s=s.max_hold_s)
+            f = w.simulate(q, **kw, data_delay_ms=s.data_delay_ms, order_delay_ms=s.order_delay_ms, size=s.size, max_pos=s.max_pos, queue=s.queue, max_hold_s=s.max_hold_s, max_orders=pol.max_orders)
             rows.append({"ticker": w.ticker, "day": w.day, "problem": None, "policy": pol.label, "data_ms": s.data_delay_ms, "order_ms": s.order_delay_ms,
-                         "queue": s.queue, "hold_s": s.max_hold_s, "size": s.size, "left": left_over(f), **score(w, e, f)})
+                         "queue": s.queue, "hold_s": s.max_hold_s, "size": s.size, "left": left_over(f), "events": int(e["ts"].size),
+                         "wanted": int((q != 0).any(1).sum()) if pol.kind == "ladder" else int(e["ts"].size), **score(w, e, f)})
     return rows
 
 
@@ -150,7 +155,8 @@ def summarise(df: pl.DataFrame) -> pl.DataFrame:
     key = ["queue", "data_ms", "order_ms", *(c for c in ("hold_s", "size") if c in df.columns), "policy"]
     money = ["settle", *(f"mark{s}" for s in MARKOUTS_S)]
     more = [c for c in ("level0", "level1", "level2", "level3") if c in df.columns]
-    daily = df.group_by(*key, "day").agg(pl.len().alias("markets"), pl.col("contracts", "fills", "orders", "cancels", "left", "taker", "fees", *money, *more).sum(),
+    seen = [c for c in ("entries", "events", "wanted") if c in df.columns]
+    daily = df.group_by(*key, "day").agg(pl.len().alias("markets"), pl.col("contracts", "fills", "orders", "cancels", "left", "taker", "fees", *money, *more, *seen).sum(),
                                          pl.col("capital").max())
     rows = []
     for k, g in daily.group_by(key, maintain_order=True):
@@ -160,6 +166,9 @@ def summarise(df: pl.DataFrame) -> pl.DataFrame:
                                                  # most ever paid for a position, and the spread of a day's profit
                                                  "capital": g["capital"].max(), "day_usd": g["settle"].mean(), "day_sd": g["settle"].std() if g.height > 1 else None}
         row |= {c: (g[c].fill_null(0).sum() / m.sum()) for c in more}
+        if seen:
+            # Entry orders a market and for each fill, and the share of book states at which an entry was wanted.
+            row |= {"entries": g["entries"].sum() / m.sum(), "per_fill": g["entries"].sum() / max(g["fills"].sum(), 1), "wanted": g["wanted"].sum() / max(g["events"].sum(), 1)}
         for col in ("mark10", "settle"):
             v = g[col].to_numpy()
             lo, hi = bootstrap_ratio(v[:, None], m[:, None])

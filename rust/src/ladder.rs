@@ -485,7 +485,7 @@ mod tests {
         for cancels in [CancelModel::Pessimistic, CancelModel::ProRata, CancelModel::Optimistic, CancelModel::Matched] {
             let got = w.run(1, |_| [vec![10], vec![10]], Params { cancels, topup: 2.0, ..params() });
             let want = w.with(|rows, trades, n| {
-                let p = sim::Params { data_delay: 10 * MS, order_delay: 10 * MS, size: 10, exit_size: 100_000, max_pos: 100_000, cancels, from: 0, until: i64::MAX, max_hold: 0 };
+                let p = sim::Params { data_delay: 10 * MS, order_delay: 10 * MS, size: 10, exit_size: 100_000, max_pos: 100_000, cancels, from: 0, until: i64::MAX, max_hold: 0, max_orders: 0 };
                 sim::run(rows, trades, &vec![BEST; 2 * n], &vec![NONE; 2 * n], None, &p).unwrap()
             });
             let a: Vec<_> = got.fills.iter().map(|f| (f.ts, f.side, f.price, f.size, f.placed)).collect();
